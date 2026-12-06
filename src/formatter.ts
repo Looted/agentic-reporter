@@ -217,9 +217,16 @@ export function formatHeader(totalTests: number, workers: number, project: strin
 /**
  * Format the overflow warning.
  */
-export function formatOverflowWarning(maxFailures: number, suppressedCount: number): string {
+export function formatOverflowWarning(
+  maxFailures: number,
+  suppressedCount: number,
+  aborted = true
+): string {
+  const outcome = aborted
+    ? 'Execution aborted. Fix the above issues first.'
+    : 'Further failure details were suppressed. Fix the above issues first.';
   return `  <overflow_warning suppressed="${suppressedCount}">
-    Max failure limit (${maxFailures}) reached. Execution aborted. Fix the above issues first.
+    Max failure limit (${maxFailures}) exceeded. ${outcome}
   </overflow_warning>`;
 }
 

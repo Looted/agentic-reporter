@@ -180,7 +180,7 @@ describe('formatter', () => {
   describe('formatOverflowWarning', () => {
     it('formats suppressed failure count', () => {
       expect(formatOverflowWarning(2, 3)).toContain('suppressed="3"');
-      expect(formatOverflowWarning(2, 3)).toContain('Max failure limit (2) reached');
+      expect(formatOverflowWarning(2, 3)).toContain('Max failure limit (2) exceeded');
     });
   });
 

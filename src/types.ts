@@ -21,7 +21,7 @@ export interface AgenticReporterOptions {
   checkPreviousReports?: boolean;
   /** Behavior when previous failure reports exist (default: prompt) */
   previousReportsPolicy?: PreviousReportsPolicy;
-  /** Immediately terminate execution when max failures is reached (default: false) */
+  /** Immediately terminate execution when max failures is reached (default: true) */
   exitOnExceedingMaxFailures?: boolean;
   /** Interval in milliseconds to emit an XML progress update, or false to disable (default: 60000) */
   progressInterval?: number | false;
@@ -41,6 +41,11 @@ export interface AgenticReporterOptions {
    * Default: `agentic-run-manifest.json` inside the output directory.
    */
   manifestPath?: string;
+  /**
+   * Error classification patterns checked before the built-in ones. The first
+   * match wins, so these take precedence over `DEFAULT_HINT_PATTERNS`.
+   */
+  hintPatterns?: HintPattern[];
 }
 
 /** Data passed to the getReproduceCommand callback */
@@ -55,7 +60,12 @@ export interface ReproduceCommandData {
 export type ResolvedOptions = Required<
   Omit<
     AgenticReporterOptions,
-    'outputStream' | 'maxFailures' | 'progressInterval' | 'getReproduceCommand' | 'manifestPath'
+    | 'outputStream'
+    | 'maxFailures'
+    | 'progressInterval'
+    | 'getReproduceCommand'
+    | 'manifestPath'
+    | 'hintPatterns'
   >
 > & {
   maxFailures: number;
@@ -63,6 +73,7 @@ export type ResolvedOptions = Required<
   outputStream: NodeJS.WritableStream;
   getReproduceCommand?: (data: ReproduceCommandData) => string;
   manifestPath?: string;
+  hintPatterns?: HintPattern[];
 };
 
 /** Non-interactive behavior for previous failure reports */
