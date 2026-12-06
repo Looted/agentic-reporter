@@ -165,6 +165,45 @@ describe('AgenticReporter', () => {
     expect(manifest?.failedTests).not.toContain('flaky-test-id');
   });
 
+  it('records the identity of a suppressed failure so the manifest still reconciles', () => {
+    reporter = new AgenticReporter({ outputStream, maxFailures: 1 });
+    reporter.onBegin(createConfig(), createSuite([]));
+
+    // The overflow guard finalizes the manifest and then exits. `process.exit`
+    // is mocked, so without throwing here execution would fall through to
+    // `emitFailure` and write a detail block a real run never writes. One-shot,
+    // so the shared spy keeps its normal behaviour for every other test.
+    let manifestAtExit: Record<string, unknown> | undefined;
+    mockExit.mockImplementationOnce((() => {
+      manifestAtExit = lastManifest();
+      throw new Error('__exit__');
+    }) as never);
+
+    const alpha = { ...mockTest, id: 'alpha-id' };
+    const beta = {
+      ...mockTest,
+      id: 'beta-id',
+      titlePath: () => ['', 'chromium', 'b.spec.ts', 'beta'],
+    };
+
+    reporter.onTestEnd(alpha as any, mockResult as any);
+    expect(() => reporter.onTestEnd(beta as any, mockResult as any)).toThrow('__exit__');
+
+    const manifest = manifestAtExit;
+    expect(manifest).toMatchObject({ failed: 2, suppressed: 1 });
+
+    // The invariant the README documents: every failure on a final attempt
+    // yields exactly one identity, whether or not its detail block was written.
+    const failedTests = manifest?.failedTests as string[];
+    expect(failedTests).toEqual(['alpha-id', 'beta-id']);
+    expect(manifest?.failed).toBe(failedTests.length);
+
+    // The second failure was suppressed, so its verbose XML was never written —
+    // but its identity survives, which is what lets CI tell which tests were
+    // dropped rather than having to guess.
+    expect(failedTests).toContain('beta-id');
+  });
+
   it('writes the manifest to a custom relative path', () => {
     reporter = new AgenticReporter({
       outputStream,

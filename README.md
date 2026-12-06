@@ -95,7 +95,7 @@ agenticReporter({ manifestPath: 'agentic-run-manifest.{project}.json' });
   "workers": 4,
   "passed": 42,
   "failed": 2,
-  "failedTests": ["e1a2b3c4"],
+  "failedTests": ["e1a2b3c4", "7f3d9a2b"],
   "flaky": 1,
   "flakyTests": ["9z8y7x6w"],
   "skipped": 0,
