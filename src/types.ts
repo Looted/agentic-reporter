@@ -58,7 +58,15 @@ export type PreviousReportsPolicy = 'prompt' | 'warn' | 'fail' | 'ignore';
 /** Error type classification for debugging hints */
 export type ErrorType = 'timeout' | 'assertion' | 'network' | 'interrupted' | 'unknown';
 
-/** High-level phase where a failure originated */
+/**
+ * High-level phase where a failure originated.
+ *
+ * `data_setup` is deprecated and no longer produced: nothing structural
+ * distinguishes a seed failure from any other setup failure, so the
+ * classifier reports `setup` for both. The variant stays in the union so
+ * consumers that match on it keep compiling; it is scheduled for removal
+ * in 1.0.0.
+ */
 export type FailurePhase = 'setup' | 'data_setup' | 'assertion' | 'runtime' | 'unknown';
 
 /** Failure source summary for agents */

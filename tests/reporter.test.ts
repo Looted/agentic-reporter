@@ -568,18 +568,23 @@ describe('AgenticReporter', () => {
       id: 'project-file-test-id',
       titlePath: () => ['root', 'suite', 'should fail'],
     };
-    const beforeEachResult = {
-      ...mockResult,
-      error: {
-        message: 'Test timeout of 60000ms exceeded while running "beforeEach" hook.',
-        stack: 'Error: timeout\n    at tests/example.spec.ts:10:5',
-      },
-    };
+    const message = 'Test timeout of 60000ms exceeded while running "beforeEach" hook.';
 
     reporter.onBegin(createConfig(), createSuite([testWithId]));
     reporter.onTestEnd(
       testWithId as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
-      beforeEachResult as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+      {
+        ...mockResult,
+        steps: [
+          {
+            category: 'hook',
+            title: 'Before Hooks',
+            error: { message },
+            steps: [{ category: 'hook', title: 'beforeEach hook', error: { message }, steps: [] }],
+          },
+        ],
+        error: { message, stack: 'Error: timeout\n    at tests/example.spec.ts:10:5' },
+      } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
     );
 
     const output = await streamToString(outputStream);
@@ -587,82 +592,200 @@ describe('AgenticReporter', () => {
     expect(output).toContain('<project>chromium</project>');
     expect(output).toContain('<test_id>project-file-test-id</test_id>');
     expect(output).toContain('<full_title_path>root › suite › should fail</full_title_path>');
-    expect(output).toContain('<failure_source phase="setup"');
-    expect(output).toContain('beforeEach hook');
+    expect(output).toContain('<failure_source phase="setup">beforeEach hook</failure_source>');
   });
 
-  it('classifies seed and assertion failures by source', async () => {
-    reporter.onBegin(createConfig(), createSuite([mockTest]));
+  // The phase now comes from Playwright's own step categories instead of from
+  // substring-matching the error text. The trees below are shaped like the ones
+  // Playwright really produces — checked by running genuine failures through a
+  // probe reporter — where a failure is attached to every step on the path from
+  // the failing step up to the root, so the deepest match is the origin.
+  describe('failure source classification', () => {
+    const step = (
+      category: string,
+      title: string,
+      error?: Record<string, string>
+    ): Record<string, unknown> => ({ category, title, error, steps: [] });
 
-    reporter.onTestEnd(
-      mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
-      {
-        ...mockResult,
-        error: {
-          message: 'Error: Failed to seed duplicate annotations: duplicate timeKey',
-          stack: 'Error: Failed to seed duplicate annotations\n    at tests/example.spec.ts:62:22',
-        },
-      } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
-    );
-    reporter.onTestEnd(
-      mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
-      {
-        ...mockResult,
-        error: {
-          message: 'Error: expect(locator).toBeVisible() failed',
-          stack: 'Error: expect(locator).toBeVisible() failed\n    at tests/example.spec.ts:216:9',
-        },
-      } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+    const wrap = (parent: Record<string, unknown>, ...children: unknown[]): unknown => ({
+      ...parent,
+      steps: children,
+    });
+
+    const phaseOf = async (
+      steps: unknown[],
+      error: Record<string, string>
+    ): Promise<string> => {
+      const stream = new PassThrough();
+      const isolated = new AgenticReporter({ outputStream: stream, enableDetailedReport: false });
+
+      isolated.onBegin(createConfig(), createSuite([mockTest]));
+      isolated.onTestEnd(
+        mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
+        { ...mockResult, steps, error } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+      );
+
+      const output = await streamToString(stream);
+      const match = /<failure_source phase="([^"]+)">([^<]*)<\/failure_source>/.exec(output);
+      expect(match, 'expected a <failure_source> element').not.toBeNull();
+      return `${match?.[1]}|${match?.[2]}`;
+    };
+
+    it.each([
+      ['hook', 'beforeEach hook', 'setup', 'beforeEach hook'],
+      ['hook', 'beforeAll hook', 'setup', 'beforeAll hook'],
+      // The title is user content and goes through `escapeXml` like everything
+      // else, so a fixture named with quotes or angle brackets cannot break the
+      // XML. The escaped form is the expectation, not a workaround.
+      ['fixture', 'Fixture "auth"', 'setup', 'Fixture &quot;auth&quot;'],
+      ['expect', 'Expect "toBe"', 'assertion', 'assertion failure'],
+      ['pw:api', 'Click', 'runtime', 'test runtime'],
+      ['test.step', 'seed the database', 'runtime', 'test runtime'],
+      ['test.attach', 'attach screenshot', 'runtime', 'test runtime'],
+      // A category this reporter has never seen is not evidence of a phase it
+      // does know, so it falls back to the test's own code.
+      ['some-future-category', 'Whatever', 'runtime', 'test runtime'],
+      // `STEP_PHASES` is a plain object, so a bare index would also answer for
+      // anything on `Object.prototype`. `constructor` and `toString` are the
+      // two that would otherwise return a function instead of `undefined`.
+      ['constructor', 'Whatever', 'runtime', 'test runtime'],
+      ['toString', 'Whatever', 'runtime', 'test runtime'],
+    ])(
+      'maps a %s step titled %j to %s',
+      async (category, title, phase, summary) => {
+        const message = 'Error: boom';
+        const result = await phaseOf([step(category, title, { message })], { message });
+        expect(result).toBe(`${phase}|${summary}`);
+      }
     );
 
-    const output = await streamToString(outputStream);
+    // A setup step's title is the useful part, so it is trimmed rather than
+    // passed through raw. A blank title says nothing and falls back to the
+    // generic summary; a padded one must not leak its padding into the XML.
+    it.each([
+      ['   ', 'setup hook'],
+      ['  beforeEach hook  ', 'beforeEach hook'],
+    ])('handles a setup step titled %j', async (title, summary) => {
+      const message = 'Error: boom';
+      const result = await phaseOf([step('hook', title, { message })], { message });
+      expect(result).toBe(`setup|${summary}`);
+    });
 
-    expect(output).toContain('<failure_source phase="data_setup"');
-    expect(output).toContain('seed failure');
-    expect(output).toContain('<failure_source phase="assertion"');
-    expect(output).toContain('assertion failure');
-  });
+    // `title` is required on a real TestStep, but a partial one must not take
+    // the whole failure block down with a TypeError.
+    it('handles a setup step with no title', async () => {
+      const message = 'Error: boom';
+      const orphan = { category: 'hook', error: { message } };
+      const result = await phaseOf([orphan], { message });
+      expect(result).toBe('setup|setup hook');
+    });
 
-  it('classifies fixture setup runtime and unknown failure sources', async () => {
-    reporter.onBegin(createConfig(), createSuite([mockTest]));
-    reporter.onTestEnd(
-      mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
-      {
-        ...mockResult,
-        error: {
-          message: 'Fixture "$tags" failed',
-          stack: 'Error: fixture failure',
-        },
-      } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
-    );
-    reporter.onTestEnd(
-      mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
-      {
-        ...mockResult,
-        error: {
-          message: 'Application crashed unexpectedly',
-          stack: 'Error: app crash',
-        },
-      } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
-    );
-    reporter.onTestEnd(
-      mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
-      {
-        ...mockResult,
-        error: {
-          message: '',
-          stack: '',
-        },
-      } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
-    );
+    // `steps` is required on a real TestStep, but a synthetic or partial result
+    // need not have it, and a missing child list must not throw.
+    it('tolerates a step with no child list', async () => {
+      const message = 'Error: boom';
+      const orphan = { category: 'expect', title: 'Expect "toBe"', error: { message } };
+      const result = await phaseOf([orphan], { message });
+      expect(result).toBe('assertion|assertion failure');
+    });
 
-    const output = await streamToString(outputStream);
+    // The old classifier read the error message and the stack. Each of these
+    // messages contains a substring it matched, and each was relabelled into a
+    // phase the step tree contradicts. The category decides now, so the text
+    // cannot move the answer — which is the whole point of the change.
+    it.each([
+      ['to be', 'Error: there is to be no retry for this test'],
+      ['locator', 'Error: locator resolved to 3 elements, expected 1'],
+      ['fixture', 'Error: cannot read /fixtures/user.ts'],
+      ['seed', 'Error: random seed 42 produced an empty list'],
+      ['test data', 'Error: test data factory returned undefined'],
+      ['duplicate annotations', 'Error: duplicate annotations for test "x"'],
+      ['expect(', 'Error: expect(received) was never called'],
+    ])('ignores the misleading substring %j in a runtime failure', async (_label, message) => {
+      const result = await phaseOf([step('pw:api', 'Click', { message })], { message });
+      expect(result).toBe('runtime|test runtime');
+    });
 
-    expect(output).toContain('<failure_source phase="setup">setup hook</failure_source>');
-    expect(output).toContain('<failure_source phase="runtime">test runtime</failure_source>');
-    expect(output).toContain(
-      '<failure_source phase="unknown">unknown failure source</failure_source>'
-    );
+    // Playwright attaches the failure to every step on the path to the root.
+    // The deepest one is the origin, so an outer wrapper must not win.
+    it('prefers the deepest step carrying the error', async () => {
+      const message = 'Error: expect(received).toBe(expected)';
+      const steps = [
+        wrap(
+          step('test.step', 'outer', { message }),
+          wrap(
+            step('test.step', 'inner', { message }),
+            step('expect', 'Expect "toBe"', { message })
+          )
+        ),
+      ];
+
+      expect(await phaseOf(steps, { message })).toBe('assertion|assertion failure');
+    });
+
+    // A timeout is recorded on the result, not on any step: the test body was
+    // mid-`await` when the clock ran out. An unrelated error thrown by
+    // `afterEach` *is* on a step, and must not be mistaken for the failure.
+    // Matching on the message is what keeps the two apart.
+    it('does not attribute a timeout to an unrelated afterEach error', async () => {
+      const message = 'Test timeout of 300ms exceeded.';
+      const steps = [
+        wrap(
+          step('hook', 'After Hooks', { message: 'Error: afterEach boom' }),
+          step('hook', 'afterEach hook', { message: 'Error: afterEach boom' })
+        ),
+      ];
+
+      expect(await phaseOf(steps, { message })).toBe('runtime|test runtime');
+    });
+
+    it('reports runtime when steps exist but none carries the error', async () => {
+      const steps = [step('hook', 'Before Hooks'), step('hook', 'After Hooks')];
+      expect(await phaseOf(steps, { message: 'Error: kaboom' })).toBe('runtime|test runtime');
+    });
+
+    // A step whose error object carries neither a message nor a value cannot be
+    // correlated with anything, so it must not be treated as the origin.
+    it('ignores a step whose error carries no message', async () => {
+      const steps = [step('expect', 'Expect "toBe"', {}), step('hook', 'Before Hooks')];
+      expect(await phaseOf(steps, { message: 'Error: kaboom' })).toBe('runtime|test runtime');
+    });
+
+    // Defensive: a result with no error at all has nothing to correlate a step
+    // against. Matching on the empty string would latch onto whichever step
+    // happened to carry a failure.
+    it('reports runtime when the result carries no error', async () => {
+      const stream = new PassThrough();
+      const isolated = new AgenticReporter({ outputStream: stream, enableDetailedReport: false });
+
+      isolated.onBegin(createConfig(), createSuite([mockTest]));
+      isolated.onTestEnd(
+        mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
+        {
+          ...mockResult,
+          steps: [step('expect', 'Expect "toBe"', { message: 'Error: something' })],
+          error: undefined,
+        } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+      );
+
+      const output = await streamToString(stream);
+      expect(output).toContain('<failure_source phase="runtime">test runtime</failure_source>');
+    });
+
+    it('reports unknown when no step was recorded at all', async () => {
+      expect(await phaseOf([], { message: 'Error: boom' })).toBe(
+        'unknown|unknown failure source'
+      );
+    });
+
+    // `value` is what Playwright records when anything other than an Error was
+    // thrown, in which case there is no `message` to compare.
+    it('matches a thrown non-Error value', async () => {
+      const result = await phaseOf([step('expect', 'Expect "toBe"', { value: 'not an error' })], {
+        value: 'not an error',
+      });
+      expect(result).toBe('assertion|assertion failure');
+    });
   });
 
   it('omits attachment output when includeAttachments is false', async () => {
