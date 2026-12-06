@@ -34,9 +34,12 @@ export {
   buildMarkdownContext,
   formatFailure,
   formatHeader,
+  formatProgress,
   formatOverflowWarning,
   formatSummary,
 } from './formatter';
+export { getConsoleLogs, truncateLogs } from './logProcessor';
+export { extractHtmlSnapshot } from './traceParser';
 
 /**
  * Helper to configure the reporter with type safety

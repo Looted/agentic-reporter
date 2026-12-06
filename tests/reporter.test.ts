@@ -682,6 +682,35 @@ describe('AgenticReporter', () => {
     );
   });
 
+  it('checks each attachment path once per failure', async () => {
+    reporter = new AgenticReporter({ outputStream });
+    const checked: string[] = [];
+    vi.mocked(fs.existsSync).mockImplementation((targetPath) => {
+      checked.push(String(targetPath));
+      return false;
+    });
+
+    reporter.onBegin(createConfig(), createSuite([mockTest]));
+    reporter.onTestEnd(
+      mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
+      {
+        ...mockResult,
+        attachments: [
+          { name: 'a', path: 'attach-a.png' },
+          { name: 'b', path: 'attach-b.png' },
+          { name: 'c', path: 'attach-c.png' },
+        ],
+      } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+    );
+
+    await streamToString(outputStream);
+
+    // The detailed report and the stdout block share one attachment scan. Each
+    // path is a blocking stat, so this used to cost two syscalls per failure.
+    const attachmentChecks = checked.filter((p) => p.startsWith('attach-'));
+    expect(attachmentChecks).toHaveLength(3);
+  });
+
   it('omits attachment output when includeAttachments is false', async () => {
     reporter = new AgenticReporter({ outputStream, includeAttachments: false });
     reporter.onBegin(createConfig(), createSuite([mockTest]));
@@ -821,6 +850,9 @@ describe('AgenticReporter', () => {
   });
 
   it('ignores an output directory it cannot read', async () => {
+    // scanExistingReports bails before readdirSync unless the directory exists,
+    // so both halves have to be set up or the catch is never reached.
+    vi.mocked(fs.existsSync).mockReturnValue(true);
     vi.mocked(fs.readdirSync).mockImplementation(() => {
       throw new Error('EACCES');
     });

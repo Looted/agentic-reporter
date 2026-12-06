@@ -365,27 +365,37 @@ class AgenticReporter implements Reporter {
     }
 
     // Generate detailed report asynchronously
+    //
+    // The two variants below differ in exactly three fields: `stack` and `logs`
+    // take different limits, and only the stdout copy can name the details file.
+    // Building the shared ones once keeps them from drifting again — the
+    // duplicate literal also meant `getAttachments()` ran twice per failure, and
+    // that walks the filesystem once per attachment.
+    const baseContext: Omit<FailureContext, 'stack' | 'logs' | 'detailsPath'> = {
+      failureId,
+      errorType,
+      projectName,
+      testId,
+      fullTitlePath,
+      failureSource,
+      fileName: path.basename(test.location.file),
+      lineNumber: test.location.line,
+      duration: result.duration,
+      retry: result.retry,
+      errorMessage,
+      attachments: this.options.includeAttachments ? this.getAttachments(result) : '',
+      hint,
+      title: test.title,
+      reproduceCommand,
+      snapshotPath,
+      workingServerUrl: this.workingServerUrl,
+    };
+
     if (this.options.enableDetailedReport) {
       const fullContext: FailureContext = {
-        failureId,
-        errorType,
-        projectName,
-        testId,
-        fullTitlePath,
-        failureSource,
-        fileName: path.basename(test.location.file),
-        lineNumber: test.location.line,
-        duration: result.duration,
-        retry: result.retry,
-        errorMessage,
+        ...baseContext,
         stack: cleanStack(error?.stack ?? '', 1000), // High limit for detailed report
         logs: fullLogs,
-        attachments: this.options.includeAttachments ? this.getAttachments(result) : '',
-        hint,
-        title: test.title,
-        reproduceCommand,
-        snapshotPath,
-        workingServerUrl: this.workingServerUrl,
       };
 
       const fileContent = formatFailure(fullContext, {
@@ -412,28 +422,12 @@ class AgenticReporter implements Reporter {
 
     // Emit standard output synchronously to maintain correct ordering
     const context: FailureContext = {
-      failureId,
-      errorType,
-      projectName,
-      testId,
-      fullTitlePath,
-      failureSource,
-      fileName: path.basename(test.location.file),
-      lineNumber: test.location.line,
-      duration: result.duration,
-      retry: result.retry,
-      errorMessage,
+      ...baseContext,
       stack: cleanStack(error?.stack ?? '', this.options.maxStackFrames),
       logs: this.options.enableDetailedReport
         ? truncateLogs(fullLogs, this.options.maxLogLines, this.options.maxLogChars)
         : this.getConsoleLogs(result, this.options.maxLogLines, this.options.maxLogChars),
-      attachments: this.options.includeAttachments ? this.getAttachments(result) : '',
-      hint,
-      title: test.title,
-      reproduceCommand,
       detailsPath,
-      snapshotPath,
-      workingServerUrl: this.workingServerUrl,
     };
 
     this.write(formatFailure(context, this.options));
