@@ -33,6 +33,8 @@ type ArchiveSpec = {
   readStreamError?: boolean;
   /** The entry opens, but the read stream then fails. */
   failRead?: boolean;
+  /** `openReadStream` succeeds but hands back no stream. */
+  nullStream?: boolean;
   /** The entry opens and stays open until the test pushes to it. */
   holdRead?: boolean;
 };
@@ -42,6 +44,8 @@ const state = vi.hoisted(() => ({
   archives: [] as ArchiveSpec[],
   instances: [] as { emit: (event: string, ...args: unknown[]) => boolean }[],
   heldStreams: [] as { push: (chunk: string | null) => boolean }[],
+  /** Options each `yauzl.open` call received. */
+  openOptions: [] as unknown[],
   openCalls: 0,
   readStreamCalls: 0,
   closeCalls: 0,
@@ -102,6 +106,10 @@ vi.mock('yauzl', async () => {
           );
           return;
         }
+        if (this.spec.nullStream) {
+          cb(null, undefined);
+          return;
+        }
         if (this.spec.holdRead) {
           const held = new Readable({ read() {} });
           state.heldStreams.push(held as never);
@@ -115,11 +123,12 @@ vi.mock('yauzl', async () => {
 
   const open = (
     _zipPath: string,
-    _options: unknown,
+    options: unknown,
     cb: (err: Error | null, zipfile?: unknown) => void
   ): void => {
     const spec = state.archives[state.openCalls] ?? {};
     state.openCalls++;
+    state.openOptions.push(options);
     setImmediate(() => {
       if (spec.openError) {
         cb(new Error('open failed'));
@@ -142,6 +151,7 @@ const resetState = (): void => {
   state.archives = [];
   state.instances = [];
   state.heldStreams = [];
+  state.openOptions = [];
   state.openCalls = 0;
   state.readStreamCalls = 0;
   state.closeCalls = 0;
@@ -316,6 +326,15 @@ describe('extractHtmlSnapshot', () => {
       expect(state.closeCalls).toBe(1);
     });
 
+    it('resolves when openReadStream hands back no stream', async () => {
+      // The guard is `err3 || !readStream`; only the first half is otherwise
+      // exercised, so the null-stream half needs its own case.
+      state.archives = extractable({ nullStream: true });
+
+      expect(await settles(extractHtmlSnapshot(zipPath, outputPath))).toBeUndefined();
+      expect(state.closeCalls).toBe(1);
+    });
+
     it('resolves when the read stream errors mid-read', async () => {
       // `.pipe()` does not forward source errors, so the read stream needs its
       // own handler or the promise hangs.
@@ -379,6 +398,18 @@ describe('extractHtmlSnapshot', () => {
 
       expect(result).toBe(outputPath);
     });
+  });
+
+  it('asks yauzl for lazy entries on both opens', async () => {
+    state.archives = extractable();
+
+    expect(await settles(extractHtmlSnapshot(zipPath, outputPath))).toBe(outputPath);
+
+    // Without lazyEntries yauzl buffers every entry up front, which for a large
+    // trace.zip is a memory regression the extractor exists to avoid. The fake
+    // archive ignores the options, so nothing else would notice if they changed.
+    expect(state.openCalls).toBe(2);
+    expect(state.openOptions).toEqual([{ lazyEntries: true }, { lazyEntries: true }]);
   });
 
   it('does not open a second archive when there is nothing to extract', async () => {
