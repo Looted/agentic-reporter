@@ -249,9 +249,9 @@ describe('AgenticReporter', () => {
     const expectedSnapshotName = `${sanitizeId(mockTest.titlePath().join('_'))}-snapshot.html`;
     const expectedSnapshotPath = path.join('test-results-mock', expectedSnapshotName);
 
-    // Mock file existence in fs.promises.readdir during onBegin
-    vi.mocked(fs.promises.stat).mockResolvedValue({ isDirectory: () => true } as any);
-    vi.mocked(fs.promises.readdir).mockResolvedValue([expectedFileName, expectedSnapshotName] as any);
+    // scanExistingReports reads the directory synchronously during onBegin.
+    vi.mocked(fs.existsSync).mockReturnValue(true);
+    vi.mocked(fs.readdirSync).mockReturnValue([expectedFileName, expectedSnapshotName] as any);
 
     await reporter.onBegin(config, { allTests: () => [] } as any);
 
@@ -263,6 +263,23 @@ describe('AgenticReporter', () => {
 
     expect(fs.promises.unlink).toHaveBeenCalledWith(expectedPath);
     expect(fs.promises.unlink).toHaveBeenCalledWith(expectedSnapshotPath);
+  });
+
+  it('does not queue deletions for tests that never failed', async () => {
+    // An empty output directory means there is nothing to clean up, so a green
+    // run must not issue any unlink syscalls at all.
+    vi.mocked(fs.existsSync).mockReturnValue(true);
+    vi.mocked(fs.readdirSync).mockReturnValue([] as any);
+
+    reporter.onBegin(createConfig(), createSuite([]));
+    reporter.onTestEnd(
+      mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
+      { ...mockResult, status: 'passed' } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+    );
+
+    await reporter.onEnd({ status: 'passed' } as unknown as Parameters<AgenticReporter['onEnd']>[0]);
+
+    expect(fs.promises.unlink).not.toHaveBeenCalled();
   });
 
   it('reports flaky tests as failures and emits details', async () => {
@@ -919,7 +936,9 @@ describe('AgenticReporter', () => {
   });
 
   it('ignores deletion failures for stale detailed reports', () => {
+    const expectedFileName = `${sanitizeId(mockTest.titlePath().join('_'))}-details.xml`;
     vi.mocked(fs.existsSync).mockReturnValue(true);
+    vi.mocked(fs.readdirSync).mockReturnValue([expectedFileName] as any);
     vi.mocked(fs.promises.unlink).mockRejectedValueOnce(new Error('locked'));
 
     reporter.onBegin(createConfig(), createSuite([]));

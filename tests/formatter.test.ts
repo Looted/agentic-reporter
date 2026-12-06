@@ -211,6 +211,42 @@ describe('formatter', () => {
       expect(summary).toContain('</test_run>');
     });
   });
+
+  describe('CDATA safety', () => {
+    it('splits a ]]> sequence so it cannot terminate the section early', () => {
+      const context = createFailureContext({
+        stack: 'Error: payload contained ]]> and kept going',
+      });
+
+      const output = formatFailure(context, createOptions());
+
+      // A bare terminator in the payload would close the section and corrupt
+      // the rest of the document.
+      expect(output).not.toContain(']]> and kept going');
+      // Replaced by a section break that an XML parser reassembles verbatim.
+      expect(output).toContain(']]]]><![CDATA[> and kept going');
+    });
+
+    it('leaves markdown without a terminator untouched', () => {
+      const context = createFailureContext();
+      const output = formatFailure(context, createOptions());
+      expect(output).not.toContain(']]]]><![CDATA[>');
+    });
+  });
+
+  describe('console log label', () => {
+    it('omits the line count when maxLogLines is infinite', () => {
+      const options = { ...createOptions(), maxLogLines: Infinity };
+      const markdown = buildMarkdownContext(createFailureContext(), options);
+      expect(markdown).toContain('**Console Logs:**');
+      expect(markdown).not.toContain('Infinity');
+    });
+
+    it('keeps the line count when finite', () => {
+      const markdown = buildMarkdownContext(createFailureContext(), createOptions());
+      expect(markdown).toContain('**Console Logs (last 5):**');
+    });
+  });
 });
 
 function createFailureContext(overrides: Partial<FailureContext> = {}): FailureContext {

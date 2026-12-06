@@ -20,10 +20,11 @@ describe('getConsoleLogs', () => {
     expect(output).toBe('3\n4\n5');
   });
 
-  it('respects maxChars', () => {
+  it('respects maxChars, keeping the tail', () => {
     const result = createResult(['12345\n', '67890\n'], []);
     const output = getConsoleLogs(result, 10, 8);
-    expect(output).toBe('12345\n67\n[...truncated]');
+    // The head is dropped and flagged, so the most recent output survives.
+    expect(output).toBe('[...truncated]\n45\n67890');
   });
 
   it('handles infinite maxLines', () => {

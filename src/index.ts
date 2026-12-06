@@ -28,6 +28,7 @@ export type {
 export { classifyError, DEFAULT_HINT_PATTERNS } from './hints';
 export {
   escapeXml,
+  escapeCdata,
   sanitizeId,
   cleanStack,
   buildMarkdownContext,
