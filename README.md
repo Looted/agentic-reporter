@@ -83,7 +83,10 @@ agenticReporter({ manifestPath: 'agentic-run-manifest.{project}.json' });
 ```
 
 - Absolute paths are used as-is; relative paths resolve against the output directory.
-- `{project}` is replaced with the active project name.
+- `{project}` is replaced with the first active project name. A reporter instance
+  covers the whole run, so a multi-project run expands it once and writes a single
+  file — use a literal name, or run each project separately, if you need one file
+  per project.
 - The default file is unchanged, so single-invocation setups are unaffected.
 
 ```json
@@ -91,6 +94,7 @@ agenticReporter({ manifestPath: 'agentic-run-manifest.{project}.json' });
   "runId": "agentic-m1n2g3-4f5a6b",
   "status": "failed",
   "project": "chromium",
+  "projects": ["chromium"],
   "totalTests": 45,
   "workers": 4,
   "passed": 42,
@@ -99,6 +103,7 @@ agenticReporter({ manifestPath: 'agentic-run-manifest.{project}.json' });
   "flaky": 1,
   "flakyTests": ["9z8y7x6w"],
   "skipped": 0,
+  "notRun": 0,
   "suppressed": 0,
   "durationMs": 14520,
   "writtenAt": "2026-05-30T12:00:00.000Z"
@@ -110,11 +115,28 @@ agenticReporter({ manifestPath: 'agentic-run-manifest.{project}.json' });
 | Field           | Meaning                                                            |
 | --------------- | ------------------------------------------------------------------ |
 | `status`        | `"running"` while in flight, then the final Playwright run status.  |
-| `project`       | The active project, taken from the test suite (not merely the first project defined in the config). For a multi-project run this names the first active project. |
+| `project`       | The first active project. Kept for single-project manifests; read `projects` to know the run's real scope. |
+| `projects`      | Every project that actually ran, taken from the test suite. A `--project=alpha` run lists only `alpha`, even though the config defines more. |
 | `failed` / `failedTests`   | Failures on their final attempt. Always `failed === failedTests.length`. |
 | `flaky` / `flakyTests`     | Tests that failed and then passed on a retry. These are **not** also counted under `failed` / `failedTests`. |
+| `skipped`       | Tests Playwright reported as skipped, including `test.skip`, `test.fixme` and a skipped `describe` block. |
+| `notRun`        | Tests that produced no outcome. Zero on a completed run; non-zero while `status` is `"running"`, and when a run is cut short by `maxFailures` or a crash. |
 | `suppressed`    | Failures beyond the `maxFailures` ceiling, whose verbose detail XML was omitted. Their identities are still present in `failedTests`. |
-| `totalTests`    | Every test in the suite across all projects. It is not guaranteed to equal `passed + failed + skipped + flaky`, because intermediate retry attempts are not counted separately. |
+| `totalTests`    | Every test in the suite across all projects. |
+
+The buckets always account for the whole run:
+
+```
+passed + failed + flaky + skipped + notRun === totalTests
+```
+
+On a completed run `notRun` is zero, because an intermediate failed attempt is
+suppressed and a pass-on-retry is reclassified as flaky, so each test lands in
+exactly one bucket. It is non-zero in two situations: while the run is still in
+flight, and when the run stops early. The second is the one that matters — it is
+what tells you the difference between "two tests failed" and "two tests failed
+and five never ran", which a pass rate computed from the other fields would
+otherwise conflate.
 
 `failedTests` and `flakyTests` hold Playwright's `TestCase.id`, which is derived
 from the test file, title and project and is stable across runs. When a test has

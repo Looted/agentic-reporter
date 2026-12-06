@@ -464,6 +464,193 @@ describe('AgenticReporter', () => {
     expect(manifest?.failedTests).toHaveLength(2);
   });
 
+  // The manifest is the durable record a CI script trends against, so two
+  // things about it are easy to get quietly wrong: which projects it claims to
+  // cover, and whether every test in `totalTests` has an outcome.
+  describe('manifest scope and accounting', () => {
+    /** A suite whose top-level suites are one per project, as Playwright builds it. */
+    function createProjectSuite(
+      tests: unknown[],
+      projectNames: string[]
+    ): Parameters<AgenticReporter['onBegin']>[1] {
+      return {
+        allTests: () => tests,
+        suites: projectNames.map((name) => ({
+          project: () => ({ name }),
+          suites: [],
+        })),
+      } as unknown as Parameters<AgenticReporter['onBegin']>[1];
+    }
+
+    const inProject = (name: string, id: string): Record<string, unknown> => ({
+      ...mockTest,
+      id,
+      parent: { project: () => ({ name }) },
+    });
+
+    it('lists every active project, not just the first', () => {
+      reporter = new AgenticReporter({ outputStream });
+      reporter.onBegin(
+        createConfig(),
+        createProjectSuite(
+          [inProject('alpha', 'a'), inProject('beta', 'b')],
+          ['alpha', 'beta']
+        )
+      );
+
+      const manifest = lastManifest();
+      // `project` is kept for consumers written against the single-project
+      // manifest; `projects` is the field that says what actually ran.
+      expect(manifest).toMatchObject({
+        project: 'alpha',
+        projects: ['alpha', 'beta'],
+      });
+    });
+
+    it('lists only the project a filtered run selected', () => {
+      // `--project=alpha` leaves `config.projects` holding every project defined
+      // in playwright.config.ts, so the suite is the only place the selection is
+      // visible. Reading the config instead would list both and overstate the
+      // run's scope.
+      const config = {
+        ...createConfig(),
+        projects: [{ name: 'alpha' }, { name: 'beta' }],
+      } as Parameters<AgenticReporter['onBegin']>[0];
+
+      reporter = new AgenticReporter({ outputStream });
+      reporter.onBegin(config, createProjectSuite([inProject('alpha', 'a')], ['alpha']));
+
+      expect(lastManifest()).toMatchObject({ project: 'alpha', projects: ['alpha'] });
+    });
+
+    it('reports notRun as zero once every test has an outcome', async () => {
+      // Distinct title paths: `failureId` is derived from one, and two tests
+      // sharing it would collide in the flaky reclassification.
+      const named = (id: string): Record<string, unknown> => ({
+        ...mockTest,
+        id,
+        titlePath: () => ['tests', 'example.spec.ts', id],
+      });
+
+      const passes = named('pass');
+      const fails = named('fail');
+      const flaky = {
+        ...named('flaky'),
+        retries: 1,
+        results: [
+          { ...mockResult, status: 'failed', retry: 0 },
+          { ...mockResult, status: 'passed', retry: 1 },
+        ],
+      };
+      const skips = named('skip');
+
+      reporter = new AgenticReporter({ outputStream });
+      reporter.onBegin(createConfig(), createSuite([passes, fails, flaky, skips]));
+
+      reporter.onTestEnd(passes as any, { ...mockResult, status: 'passed' } as any);
+      reporter.onTestEnd(fails as any, mockResult as any);
+      // Fails, then passes on the retry. The first attempt is below
+      // `test.retries`, so it is suppressed and only the flaky bucket moves.
+      reporter.onTestEnd(flaky as any, mockResult as any);
+      reporter.onTestEnd(flaky as any, { ...mockResult, status: 'passed', retry: 1 } as any);
+      reporter.onTestEnd(skips as any, { ...mockResult, status: 'skipped' } as any);
+
+      await reporter.onEnd({
+        status: 'failed',
+      } as unknown as Parameters<AgenticReporter['onEnd']>[0]);
+
+      // All four buckets are populated on purpose: `notRun` sums them, and a
+      // bucket left at zero can be dropped from that sum without any test
+      // noticing.
+      expect(lastManifest()).toMatchObject({
+        totalTests: 4,
+        passed: 1,
+        failed: 1,
+        flaky: 1,
+        skipped: 1,
+        notRun: 0,
+      });
+    });
+
+    it('uses the configured project when the suite carries none', () => {
+      // The suite is the normal source of the project name; `config.projects`
+      // is the fallback. Asserting a name other than the default is what
+      // distinguishes "read the config" from "hardcode chromium".
+      const config = {
+        ...createConfig(),
+        projects: [{ name: 'firefox' }],
+      } as Parameters<AgenticReporter['onBegin']>[0];
+
+      reporter = new AgenticReporter({ outputStream });
+      reporter.onBegin(config, createSuite([]));
+
+      expect(lastManifest()).toMatchObject({ project: 'firefox', projects: ['firefox'] });
+    });
+
+    it('falls back to chromium when no project name is available', () => {
+      // Degenerate, but the reporter is built from user config and the fallback
+      // exists precisely for a missing name. An undefined project would silently
+      // drop out of the manifest — and throw on `{project}` substitution in
+      // `manifestPath`.
+      const cases: Array<Record<string, unknown>[]> = [[], [{}]];
+
+      for (const projects of cases) {
+        reporter = new AgenticReporter({ outputStream });
+        reporter.onBegin(
+          { ...createConfig(), projects } as Parameters<AgenticReporter['onBegin']>[0],
+          createSuite([])
+        );
+
+        expect(lastManifest()).toMatchObject({ project: 'chromium', projects: ['chromium'] });
+      }
+    });
+
+    it('counts the tests a cut-short run never reached', () => {
+      // The overflow guard exits the process, so the tests behind it never get
+      // an `onTestEnd`. They are in `totalTests` and in no bucket, which makes a
+      // pass rate computed from the manifest silently wrong — `1/3` here reads
+      // as "a third passed" when the truth is "one passed, two failed, one
+      // never ran".
+      const passed = { ...mockTest, id: 'p', titlePath: () => ['a.spec.ts', 'p'] };
+      const failed = { ...mockTest, id: 'f', titlePath: () => ['a.spec.ts', 'f'] };
+      const overflow = { ...mockTest, id: 'o', titlePath: () => ['a.spec.ts', 'o'] };
+      const unreached = { ...mockTest, id: 'u', titlePath: () => ['a.spec.ts', 'u'] };
+
+      reporter = new AgenticReporter({ outputStream, maxFailures: 1 });
+      reporter.onBegin(createConfig(), createSuite([passed, failed, overflow, unreached]));
+
+      // Captured at the exit rather than afterwards, so the assertion is about
+      // the manifest the reporter actually left behind mid-run.
+      let manifestAtExit: Record<string, unknown> | undefined;
+      mockExit.mockImplementationOnce((() => {
+        manifestAtExit = lastManifest();
+        return undefined as never;
+      }) as never);
+
+      reporter.onTestEnd(passed as any, { ...mockResult, status: 'passed' } as any);
+      reporter.onTestEnd(failed as any, mockResult as any);
+      reporter.onTestEnd(overflow as any, mockResult as any);
+
+      expect(mockExit).toHaveBeenCalledWith(1);
+      expect(manifestAtExit).toMatchObject({
+        totalTests: 4,
+        passed: 1,
+        failed: 2,
+        suppressed: 1,
+        notRun: 1,
+      });
+      // The invariant a consumer can rely on, on any run including a truncated one.
+      const m = manifestAtExit!;
+      expect(
+        (m.passed as number) +
+          (m.failed as number) +
+          (m.flaky as number) +
+          (m.skipped as number) +
+          (m.notRun as number)
+      ).toBe(m.totalTests);
+    });
+  });
+
   it('uses project outputDir and test-results fallback for manifests', () => {
     reporter.onBegin(
       {
