@@ -698,6 +698,188 @@ describe('AgenticReporter', () => {
     expect(output).not.toContain('trace.zip');
   });
 
+  describe('working server resolution', () => {
+    const failOnce = async (config: unknown): Promise<string> => {
+      reporter.onBegin(
+        config as Parameters<AgenticReporter['onBegin']>[0],
+        createSuite([mockTest])
+      );
+      reporter.onTestEnd(
+        mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
+        mockResult as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+      );
+      return streamToString(outputStream);
+    };
+
+    it('prefers the webServer url', async () => {
+      const output = await failOnce({
+        ...createConfig(),
+        webServer: { url: 'http://localhost:3000' },
+        projects: [{ name: 'chromium', use: { baseURL: 'http://localhost:4000' } }],
+      });
+
+      expect(output).toContain('<working_server>http://localhost:3000</working_server>');
+    });
+
+    it('falls back to the first project baseURL', async () => {
+      const output = await failOnce({
+        ...createConfig(),
+        projects: [{ name: 'chromium', use: { baseURL: 'http://localhost:4000' } }],
+      });
+
+      expect(output).toContain('<working_server>http://localhost:4000</working_server>');
+    });
+
+    it('omits the tag when no server is configured', async () => {
+      const output = await failOnce(createConfig());
+
+      expect(output).not.toContain('<working_server>');
+    });
+  });
+
+  it('reports only the final attempt of a retried failure', async () => {
+    reporter = new AgenticReporter({ outputStream, maxFailures: false });
+    const retried = { ...mockTest, retries: 2 };
+
+    reporter.onBegin(createConfig(), createSuite([retried]));
+    // Two intermediate attempts, then the one that counts.
+    reporter.onTestEnd(
+      retried as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
+      { ...mockResult, retry: 0 } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+    );
+    reporter.onTestEnd(
+      retried as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
+      { ...mockResult, retry: 1 } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+    );
+    reporter.onTestEnd(
+      retried as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
+      { ...mockResult, retry: 2 } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+    );
+
+    const output = await streamToString(outputStream);
+
+    expect(output.match(/<failure id=/g)).toHaveLength(1);
+  });
+
+  it('treats a test with no retries value as having none', async () => {
+    reporter = new AgenticReporter({ outputStream });
+    // mockTest defines no `retries`, so the `?? 0` fallback is what runs.
+    reporter.onBegin(createConfig(), createSuite([mockTest]));
+    reporter.onTestEnd(
+      mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
+      { ...mockResult, retry: 0 } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+    );
+
+    const output = await streamToString(outputStream);
+
+    expect(output).toContain('<failure id=');
+  });
+
+  it('corrects the failure count when a counted test later passes on retry', async () => {
+    reporter = new AgenticReporter({ outputStream, maxFailures: false });
+    const withResults = { ...mockTest, retries: 0, results: [] };
+
+    reporter.onBegin(createConfig(), createSuite([withResults]));
+    // Counted as a failure...
+    reporter.onTestEnd(
+      withResults as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
+      mockResult as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+    );
+    // ...then passes on a retry. The defensive correction path exists because
+    // failureId is derived from titlePath alone, so a test running in more than
+    // one project shares an id and can reach this state.
+    reporter.onTestEnd(
+      withResults as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
+      {
+        ...mockResult,
+        status: 'passed',
+        retry: 1,
+      } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+    );
+    await reporter.onEnd({ status: 'ok' } as any);
+
+    const output = await streamToString(outputStream);
+
+    // Reclassified as flaky and subtracted from the failure count.
+    expect(output).toContain('failed="0"');
+    expect(output).toContain('flaky="1"');
+  });
+
+  it('falls back to the configured project name when the test has no project', async () => {
+    reporter = new AgenticReporter({ outputStream });
+    const parentless = { ...mockTest, parent: undefined };
+
+    reporter.onBegin(createConfig(), createSuite([parentless]));
+    reporter.onTestEnd(
+      parentless as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
+      mockResult as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+    );
+
+    const output = await streamToString(outputStream);
+
+    expect(output).toContain('project="chromium"');
+  });
+
+  it('ignores an output directory it cannot read', async () => {
+    vi.mocked(fs.readdirSync).mockImplementation(() => {
+      throw new Error('EACCES');
+    });
+
+    expect(() => reporter.onBegin(createConfig(), createSuite([mockTest]))).not.toThrow();
+
+    outputStream.end();
+  });
+
+  describe('interactive prompt', () => {
+    const promptReporter = (): AgenticReporter =>
+      new AgenticReporter({ outputStream, checkPreviousReports: true });
+
+    const withPreviousReports = (): void => {
+      vi.mocked(fs.existsSync).mockReturnValue(true);
+      vi.mocked(fs.readdirSync).mockReturnValue(['old-details.xml'] as any);
+    };
+
+    it('continues when the user answers yes', async () => {
+      reporter = promptReporter();
+      withPreviousReports();
+      mockReadInput('y');
+
+      reporter.onBegin(createConfig(), { allTests: () => [] } as any);
+
+      expect(mockExit).not.toHaveBeenCalled();
+      const output = await streamToString(outputStream);
+      expect(output).toContain('<agentic-prompt type="decision">');
+      expect(output).toContain('old-details.xml');
+    });
+
+    it('exits when the user answers no', async () => {
+      reporter = promptReporter();
+      withPreviousReports();
+      mockReadInput('n');
+
+      reporter.onBegin(createConfig(), { allTests: () => [] } as any);
+
+      expect(mockExit).toHaveBeenCalledWith(1);
+      const output = await streamToString(outputStream);
+      expect(output).toContain('Exiting...');
+    });
+
+    it('proceeds when input cannot be read', async () => {
+      reporter = promptReporter();
+      withPreviousReports();
+      vi.mocked(fs.readSync).mockImplementation(() => {
+        throw new Error('EBADF');
+      });
+
+      reporter.onBegin(createConfig(), { allTests: () => [] } as any);
+
+      expect(mockExit).not.toHaveBeenCalled();
+      const output = await streamToString(outputStream);
+      expect(output).toContain('Failed to read input');
+      expect(output).toContain('Proceeding...');
+    });
+  });
+
   it('warns and still emits failure when detailed report file write fails', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     vi.mocked(fs.promises.writeFile).mockRejectedValueOnce(new Error('disk full'));
