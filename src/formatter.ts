@@ -226,7 +226,7 @@ export function formatOverflowWarning(
     ? 'Execution aborted. Fix the above issues first.'
     : 'Further failure details were suppressed. Fix the above issues first.';
   return `  <overflow_warning suppressed="${suppressedCount}">
-    Max failure limit (${maxFailures}) reached. ${outcome}
+    Max failure limit (${maxFailures}) exceeded. ${outcome}
   </overflow_warning>`;
 }
 

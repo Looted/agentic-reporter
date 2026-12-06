@@ -341,8 +341,12 @@ class AgenticReporter implements Reporter {
         const outcome = this.options.exitOnExceedingMaxFailures
           ? ' Exiting immediately to save tokens.'
           : ' Suppressing further failure details to save tokens.';
+        // "exceeded", not "reached": the guard fires on the failure *after* the
+        // ceiling, so with maxFailures: 1 the first failure is still reported in
+        // full and this message appears alongside the second. Saying "reached"
+        // reads as though the first failure triggered it.
         this.write(
-          `\n[AgenticReporter] Max failures (${this.options.maxFailures}) reached.${outcome}`
+          `\n[AgenticReporter] Max failures (${this.options.maxFailures}) exceeded.${outcome}`
         );
       }
 

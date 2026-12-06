@@ -844,7 +844,7 @@ describe('AgenticReporter', () => {
     const output = await streamToString(outputStream);
 
     // Announced once rather than once per suppressed failure.
-    expect(output.match(/Max failures \(1\) reached/g)).toHaveLength(1);
+    expect(output.match(/Max failures \(1\) exceeded/g)).toHaveLength(1);
     // Both past-limit failures are still accounted for.
     expect(output).toContain('<overflow_warning suppressed="2">');
     // The run was not aborted, so the warning must not claim it was.
