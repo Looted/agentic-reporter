@@ -123,7 +123,7 @@ class AgenticReporter implements Reporter {
   private skippedCount = 0;
   private flakyCount = 0;
   private totalDuration = 0;
-  private projectName = 'chromium';
+  private projectNames = ['chromium'];
   private workingServerUrl?: string;
   private suppressedCount = 0;
   private outputDir = 'test-results';
@@ -165,9 +165,9 @@ class AgenticReporter implements Reporter {
       .filter((name): name is string => Boolean(name));
 
     if (activeProjects.length > 0) {
-      this.projectName = activeProjects[0];
+      this.projectNames = activeProjects;
     } else if (config.projects.length > 0) {
-      this.projectName = config.projects[0].name || 'chromium';
+      this.projectNames = [config.projects[0].name || 'chromium'];
     }
 
     // Check for previous failures if enabled
@@ -535,6 +535,15 @@ class AgenticReporter implements Reporter {
     return candidate && candidate.trim() ? candidate : fallback;
   }
 
+  /**
+   * The first active project: what a single-project run reports, and the
+   * fallback for a test whose parent suite carries no project. Derived from
+   * `projectNames` so the two cannot drift.
+   */
+  private get projectName(): string {
+    return this.projectNames[0];
+  }
+
   private getProjectName(test: TestCase): string {
     const parentSuite = (test as TestCase & { parent?: Suite }).parent;
     return parentSuite?.project()?.name || this.projectName;
@@ -545,12 +554,28 @@ class AgenticReporter implements Reporter {
     return configWithOutputDir.outputDir ?? config.projects[0]?.outputDir ?? 'test-results';
   }
 
+  /**
+   * Tests with no outcome yet. Zero on a completed run; non-zero while the run
+   * is in flight, and when it is cut short — the `maxFailures` guard exits the
+   * process, and a crash leaves the rest with no `onTestEnd`.
+   *
+   * Derived rather than counted, so it cannot disagree with the buckets it
+   * reconciles against. Clamped because a negative count in a manifest a CI
+   * script reads is worse than an optimistic one; only reachable if a harness
+   * calls `onTestEnd` without `onBegin`.
+   */
+  private get notRunCount(): number {
+    const accounted = this.passedCount + this.failureCount + this.flakyCount + this.skippedCount;
+    return Math.max(0, this.totalTestsCount - accounted);
+  }
+
   private writeRunManifest(status: string): void {
     const manifestPath = this.resolveManifestPath();
     const manifest = {
       runId: this.runId,
       status,
       project: this.projectName,
+      projects: this.projectNames,
       totalTests: this.totalTestsCount,
       workers: this.workers,
       passed: this.passedCount,
@@ -559,6 +584,7 @@ class AgenticReporter implements Reporter {
       flaky: this.flakyCount,
       flakyTests: this.flakyTestIds,
       skipped: this.skippedCount,
+      notRun: this.notRunCount,
       suppressed: this.suppressedCount,
       durationMs: this.totalDuration,
       writtenAt: new Date().toISOString(),
