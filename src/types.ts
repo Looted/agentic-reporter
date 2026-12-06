@@ -29,6 +29,18 @@ export interface AgenticReporterOptions {
   outputStream?: NodeJS.WritableStream;
   /** Custom callback to generate reproduce command */
   getReproduceCommand?: (data: ReproduceCommandData) => string;
+  /**
+   * Custom location for the run manifest, so that several sequential
+   * invocations (different projects, greps or worker counts) do not
+   * overwrite each other.
+   *
+   * Absolute paths are used as-is; relative paths are resolved against the
+   * output directory. The `{project}` placeholder is replaced with the active
+   * project name, e.g. `agentic-run-manifest.{project}.json`.
+   *
+   * Default: `agentic-run-manifest.json` inside the output directory.
+   */
+  manifestPath?: string;
 }
 
 /** Data passed to the getReproduceCommand callback */
@@ -43,13 +55,14 @@ export interface ReproduceCommandData {
 export type ResolvedOptions = Required<
   Omit<
     AgenticReporterOptions,
-    'outputStream' | 'maxFailures' | 'progressInterval' | 'getReproduceCommand'
+    'outputStream' | 'maxFailures' | 'progressInterval' | 'getReproduceCommand' | 'manifestPath'
   >
 > & {
   maxFailures: number;
   progressInterval: number | false;
   outputStream: NodeJS.WritableStream;
   getReproduceCommand?: (data: ReproduceCommandData) => string;
+  manifestPath?: string;
 };
 
 /** Non-interactive behavior for previous failure reports */
