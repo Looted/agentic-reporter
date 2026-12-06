@@ -1209,6 +1209,35 @@ describe('AgenticReporter', () => {
     );
   });
 
+  it('checks each attachment path once per failure', async () => {
+    reporter = new AgenticReporter({ outputStream });
+    const checked: string[] = [];
+    vi.mocked(fs.existsSync).mockImplementation((targetPath) => {
+      checked.push(String(targetPath));
+      return false;
+    });
+
+    reporter.onBegin(createConfig(), createSuite([mockTest]));
+    reporter.onTestEnd(
+      mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
+      {
+        ...mockResult,
+        attachments: [
+          { name: 'a', path: 'attach-a.png' },
+          { name: 'b', path: 'attach-b.png' },
+          { name: 'c', path: 'attach-c.png' },
+        ],
+      } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
+    );
+
+    await streamToString(outputStream);
+
+    // The detailed report and the stdout block share one attachment scan. Each
+    // path is a blocking stat, so this used to cost two syscalls per failure.
+    const attachmentChecks = checked.filter((p) => p.startsWith('attach-'));
+    expect(attachmentChecks).toHaveLength(3);
+  });
+
   it('omits attachment output when includeAttachments is false', async () => {
     reporter = new AgenticReporter({ outputStream, includeAttachments: false });
     reporter.onBegin(createConfig(), createSuite([mockTest]));
@@ -1348,6 +1377,9 @@ describe('AgenticReporter', () => {
   });
 
   it('ignores an output directory it cannot read', async () => {
+    // scanExistingReports bails before readdirSync unless the directory exists,
+    // so both halves have to be set up or the catch is never reached.
+    vi.mocked(fs.existsSync).mockReturnValue(true);
     vi.mocked(fs.readdirSync).mockImplementation(() => {
       throw new Error('EACCES');
     });
@@ -1365,6 +1397,19 @@ describe('AgenticReporter', () => {
       vi.mocked(fs.existsSync).mockReturnValue(true);
       vi.mocked(fs.readdirSync).mockReturnValue(['old-details.xml'] as any);
     };
+
+    // The prompt is only reachable when stdin is a terminal, so the tests that
+    // exercise the interactive branch have to say so.
+    let originalIsTTY: boolean | undefined;
+
+    beforeEach(() => {
+      originalIsTTY = process.stdin.isTTY;
+      process.stdin.isTTY = true;
+    });
+
+    afterEach(() => {
+      process.stdin.isTTY = originalIsTTY;
+    });
 
     it('continues when the user answers yes', async () => {
       reporter = promptReporter();
@@ -1404,6 +1449,44 @@ describe('AgenticReporter', () => {
       const output = await streamToString(outputStream);
       expect(output).toContain('Failed to read input');
       expect(output).toContain('Proceeding...');
+    });
+
+    // Regression: on a non-TTY stdin `readSync` returns 0 bytes, the buffer stays
+    // zero-filled, and the old code read that as an answer of "no" and called
+    // process.exit(1) — failing CI runs with a bare "Exiting..." and no reason.
+    it('degrades to a warning instead of prompting when stdin is not a terminal', async () => {
+      process.stdin.isTTY = false;
+      reporter = promptReporter();
+      withPreviousReports();
+
+      reporter.onBegin(createConfig(), { allTests: () => [] } as any);
+
+      // Nobody can answer, so it must not block on a prompt or abort the run.
+      expect(fs.readSync).not.toHaveBeenCalled();
+      expect(mockExit).not.toHaveBeenCalled();
+
+      const output = await streamToString(outputStream);
+      expect(output).toContain('<agentic-prompt type="warning">');
+      expect(output).toContain('old-details.xml');
+      expect(output).not.toContain('<agentic-prompt type="decision">');
+    });
+
+    // The `warn` policy must still win over the TTY check: it is an explicit
+    // request for the non-interactive path, so it should not depend on one.
+    it('honours the warn policy without consulting stdin', async () => {
+      process.stdin.isTTY = false;
+      reporter = new AgenticReporter({
+        outputStream,
+        checkPreviousReports: true,
+        previousReportsPolicy: 'warn',
+      });
+      withPreviousReports();
+
+      reporter.onBegin(createConfig(), { allTests: () => [] } as any);
+
+      expect(mockExit).not.toHaveBeenCalled();
+      const output = await streamToString(outputStream);
+      expect(output).toContain('<agentic-prompt type="warning">');
     });
   });
 
@@ -1450,6 +1533,10 @@ describe('AgenticReporter', () => {
   });
 
   it('continues when previous report input cannot be read', async () => {
+    // Reaching the read at all requires a terminal.
+    const originalIsTTY = process.stdin.isTTY;
+    process.stdin.isTTY = true;
+
     reporter = new AgenticReporter({ outputStream, checkPreviousReports: true });
     vi.mocked(fs.existsSync).mockReturnValue(true);
     vi.mocked(fs.readdirSync).mockReturnValue(['test-details.xml'] as never);
@@ -1463,6 +1550,8 @@ describe('AgenticReporter', () => {
 
     expect(output).toContain('[AgenticReporter] Failed to read input');
     expect(mockExit).not.toHaveBeenCalled();
+
+    process.stdin.isTTY = originalIsTTY;
   });
 
   it('supports non-interactive previous report warn policy', async () => {

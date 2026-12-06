@@ -395,27 +395,37 @@ class AgenticReporter implements Reporter {
     }
 
     // Generate detailed report asynchronously
+    //
+    // The two variants below differ in exactly three fields: `stack` and `logs`
+    // take different limits, and only the stdout copy can name the details file.
+    // Building the shared ones once keeps them from drifting again — the
+    // duplicate literal also meant `getAttachments()` ran twice per failure, and
+    // that walks the filesystem once per attachment.
+    const baseContext: Omit<FailureContext, 'stack' | 'logs' | 'detailsPath'> = {
+      failureId,
+      errorType,
+      projectName,
+      testId,
+      fullTitlePath,
+      failureSource,
+      fileName: path.basename(test.location.file),
+      lineNumber: test.location.line,
+      duration: result.duration,
+      retry: result.retry,
+      errorMessage,
+      attachments: this.options.includeAttachments ? this.getAttachments(result) : '',
+      hint,
+      title: test.title,
+      reproduceCommand,
+      snapshotPath,
+      workingServerUrl: this.workingServerUrl,
+    };
+
     if (this.options.enableDetailedReport) {
       const fullContext: FailureContext = {
-        failureId,
-        errorType,
-        projectName,
-        testId,
-        fullTitlePath,
-        failureSource,
-        fileName: path.basename(test.location.file),
-        lineNumber: test.location.line,
-        duration: result.duration,
-        retry: result.retry,
-        errorMessage,
+        ...baseContext,
         stack: cleanStack(error?.stack ?? '', 1000), // High limit for detailed report
         logs: fullLogs,
-        attachments: this.options.includeAttachments ? this.getAttachments(result) : '',
-        hint,
-        title: test.title,
-        reproduceCommand,
-        snapshotPath,
-        workingServerUrl: this.workingServerUrl,
       };
 
       const fileContent = formatFailure(fullContext, {
@@ -442,28 +452,12 @@ class AgenticReporter implements Reporter {
 
     // Emit standard output synchronously to maintain correct ordering
     const context: FailureContext = {
-      failureId,
-      errorType,
-      projectName,
-      testId,
-      fullTitlePath,
-      failureSource,
-      fileName: path.basename(test.location.file),
-      lineNumber: test.location.line,
-      duration: result.duration,
-      retry: result.retry,
-      errorMessage,
+      ...baseContext,
       stack: cleanStack(error?.stack ?? '', this.options.maxStackFrames),
       logs: this.options.enableDetailedReport
         ? truncateLogs(fullLogs, this.options.maxLogLines, this.options.maxLogChars)
         : this.getConsoleLogs(result, this.options.maxLogLines, this.options.maxLogChars),
-      attachments: this.options.includeAttachments ? this.getAttachments(result) : '',
-      hint,
-      title: test.title,
-      reproduceCommand,
       detailsPath,
-      snapshotPath,
-      workingServerUrl: this.workingServerUrl,
     };
 
     this.write(formatFailure(context, this.options));
@@ -671,15 +665,7 @@ ${reportFiles.map((file) => `    <failure>${escapeXml(file)}</failure>`).join('\
       if (this.options.previousReportsPolicy === 'ignore') return;
 
       if (this.options.previousReportsPolicy === 'warn') {
-        this.write(`
-<agentic-prompt type="warning">
-  <title>Previous Failure Reports Detected</title>
-  <policy>warn</policy>
-  <message>The following tests failed in the previous run:</message>
-  <failures>
-${failureList}
-  </failures>
-</agentic-prompt>`);
+        this.writeStaleReportsWarning(failureList, 'warn');
         return;
       }
 
@@ -694,6 +680,17 @@ ${failureList}
   </failures>
 </agentic-prompt>`);
         process.exit(1);
+        return;
+      }
+
+      // A prompt is only answerable with a terminal. On a non-TTY stdin — CI, a
+      // pipe, a redirected run — `readSync` returns nothing and the run would
+      // exit(1) with a bare "Exiting..." and no explanation. Degrade to the
+      // warning instead: `checkPreviousReports` was opted into explicitly, so
+      // the information still has to reach the log, but it must not wedge the
+      // run or silently discard what was asked for.
+      if (!process.stdin.isTTY) {
+        this.writeStaleReportsWarning(failureList, 'warn');
         return;
       }
 
@@ -714,8 +711,12 @@ ${failureList}
 
       try {
         const buffer = Buffer.alloc(1);
-        fs.readSync(0, buffer, 0, 1, null);
-        const response = buffer.toString('utf-8').toLowerCase().trim();
+        const bytesRead = fs.readSync(0, buffer, 0, 1, null);
+        // Decode only what was read. At EOF (Ctrl-D) `readSync` returns 0 and
+        // leaves the buffer zero-filled, so decoding the whole buffer yields
+        // "\u0000" — which `trim()` does not strip, since NUL is not ECMAScript
+        // whitespace, and which would then read as an answer of "no".
+        const response = buffer.subarray(0, bytesRead).toString('utf-8').toLowerCase().trim();
 
         if (response !== 'y') {
           this.write('Exiting...');
@@ -726,6 +727,19 @@ ${failureList}
 [AgenticReporter] Failed to read input: ${err}. Proceeding...`);
       }
     }
+  }
+
+  /** Non-fatal "previous failure reports detected" block. */
+  private writeStaleReportsWarning(failureList: string, policy: string): void {
+    this.write(`
+<agentic-prompt type="warning">
+  <title>Previous Failure Reports Detected</title>
+  <policy>${policy}</policy>
+  <message>The following tests failed in the previous run:</message>
+  <failures>
+${failureList}
+  </failures>
+</agentic-prompt>`);
   }
 
   /** Delete failure report for a passing test */
