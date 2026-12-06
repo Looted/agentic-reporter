@@ -69,7 +69,7 @@ const DEFAULTS: ResolvedOptions = {
   enableDetailedReport: true,
   checkPreviousReports: false,
   previousReportsPolicy: 'prompt',
-  exitOnExceedingMaxFailures: false,
+  exitOnExceedingMaxFailures: true,
   progressInterval: 60000,
   outputStream: process.stdout,
 };
@@ -142,6 +142,7 @@ function resolveOptions(options: AgenticReporterOptions = {}): ResolvedOptions {
     outputStream: options.outputStream ?? DEFAULTS.outputStream,
     getReproduceCommand: options.getReproduceCommand,
     manifestPath: options.manifestPath,
+    hintPatterns: options.hintPatterns,
   };
 
   // Runtime validation
@@ -167,6 +168,7 @@ class AgenticReporter implements Reporter {
   private projectNames = ['chromium'];
   private workingServerUrl?: string;
   private suppressedCount = 0;
+  private overflowReported = false;
   private outputDir = 'test-results';
   private readonly runId = `agentic-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   private readonly failedTestIds: string[] = [];
@@ -332,17 +334,31 @@ class AgenticReporter implements Reporter {
     // Overflow Guard: stop emitting details if too many failures
     if (this.failureCount > this.options.maxFailures) {
       this.suppressedCount++;
-      this.write(
-        `\n[AgenticReporter] Max failures (${this.options.maxFailures}) reached. Exiting immediately to save tokens.`
-      );
-      // Clean exit
-      this.printFooter('failed');
-      // Finalize the manifest before leaving the process, otherwise it stays frozen
-      // at the `onBegin` snapshot with every counter at zero.
-      if (this.options.enableDetailedReport) {
-        this.writeRunManifest('failed');
+
+      // Announce it once, however many failures follow.
+      if (!this.overflowReported) {
+        this.overflowReported = true;
+        const outcome = this.options.exitOnExceedingMaxFailures
+          ? ' Exiting immediately to save tokens.'
+          : ' Suppressing further failure details to save tokens.';
+        this.write(
+          `\n[AgenticReporter] Max failures (${this.options.maxFailures}) reached.${outcome}`
+        );
       }
-      process.exit(1);
+
+      if (this.options.exitOnExceedingMaxFailures) {
+        // Clean exit
+        this.printFooter('failed');
+        // Finalize the manifest before leaving the process, otherwise it stays frozen
+        // at the `onBegin` snapshot with every counter at zero.
+        if (this.options.enableDetailedReport) {
+          this.writeRunManifest('failed');
+        }
+        process.exit(1);
+      }
+
+      // Keep running, but stop spending tokens on further detail blocks.
+      return;
     }
 
     this.emitFailure(test, result, failureId);
@@ -372,7 +388,13 @@ class AgenticReporter implements Reporter {
   private printFooter(status: string): void {
     // Emit overflow warning if failures were suppressed
     if (this.suppressedCount > 0) {
-      this.write(formatOverflowWarning(this.options.maxFailures, this.suppressedCount));
+      this.write(
+        formatOverflowWarning(
+          this.options.maxFailures,
+          this.suppressedCount,
+          this.options.exitOnExceedingMaxFailures
+        )
+      );
     }
 
     // Emit summary
@@ -392,7 +414,7 @@ class AgenticReporter implements Reporter {
   private emitFailure(test: TestCase, result: TestResult, failureId: string): void {
     const error = result.error;
     const errorMessage = error?.message ?? 'Unknown error';
-    const { type: errorType, hint } = classifyError(errorMessage);
+    const { type: errorType, hint } = classifyError(errorMessage, this.options.hintPatterns);
     const projectName = this.getProjectName(test);
     const testId = this.getTestId(test, failureId);
     const fullTitlePath = test.titlePath().join(' › ');

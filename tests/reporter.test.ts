@@ -649,6 +649,61 @@ describe('AgenticReporter', () => {
           (m.notRun as number)
       ).toBe(m.totalTests);
     });
+
+    it('leaves the manifest unfinalized on overflow when exitOnExceedingMaxFailures is false', async () => {
+      // The overflow guard used to end the run, so finalizing the manifest there
+      // was the only thing that could be done. Making the exit optional splits
+      // that in two: with the exit suppressed the run carries on, and the
+      // manifest has to stay open until `onEnd` can report the real totals.
+      // Finalizing at the guard would freeze it at the first overflow and hide
+      // every failure after it.
+      const passed = { ...mockTest, id: 'p', titlePath: () => ['a.spec.ts', 'p'] };
+      const failed = { ...mockTest, id: 'f', titlePath: () => ['a.spec.ts', 'f'] };
+      const overflow1 = { ...mockTest, id: 'o1', titlePath: () => ['a.spec.ts', 'o1'] };
+      const overflow2 = { ...mockTest, id: 'o2', titlePath: () => ['a.spec.ts', 'o2'] };
+      const unreached = { ...mockTest, id: 'u', titlePath: () => ['a.spec.ts', 'u'] };
+
+      reporter = new AgenticReporter({
+        outputStream,
+        maxFailures: 1,
+        exitOnExceedingMaxFailures: false,
+      });
+      reporter.onBegin(createConfig(), createSuite([passed, failed, overflow1, overflow2, unreached]));
+
+      // The `onBegin` snapshot: everything zero, status still running.
+      expect(lastManifest()).toMatchObject({ status: 'running', passed: 0, failed: 0 });
+
+      reporter.onTestEnd(passed as any, { ...mockResult, status: 'passed' } as any);
+      reporter.onTestEnd(failed as any, mockResult as any);
+      reporter.onTestEnd(overflow1 as any, mockResult as any);
+      reporter.onTestEnd(overflow2 as any, mockResult as any);
+
+      // The run was not cut short, so nothing has been finalized yet.
+      expect(mockExit).not.toHaveBeenCalled();
+      expect(lastManifest()).toMatchObject({ status: 'running', passed: 0, failed: 0 });
+
+      await reporter.onEnd({ status: 'failed' } as any);
+
+      // `onEnd` is what finalizes, and it reports the run as it actually went:
+      // both past-limit failures counted, the second one still suppressed.
+      expect(lastManifest()).toMatchObject({
+        status: 'failed',
+        totalTests: 5,
+        passed: 1,
+        failed: 3,
+        suppressed: 2,
+        notRun: 1,
+      });
+
+      const m = lastManifest()!;
+      expect(
+        (m.passed as number) +
+          (m.failed as number) +
+          (m.flaky as number) +
+          (m.skipped as number) +
+          (m.notRun as number)
+      ).toBe(m.totalTests);
+    });
   });
 
   it('uses project outputDir and test-results fallback for manifests', () => {
@@ -761,6 +816,56 @@ describe('AgenticReporter', () => {
     }
 
     expect(mockExit).not.toHaveBeenCalled();
+  });
+
+  it('keeps running but suppresses details when exitOnExceedingMaxFailures is false', async () => {
+    reporter = new AgenticReporter({
+      outputStream,
+      maxFailures: 1,
+      exitOnExceedingMaxFailures: false,
+    });
+    const config = { workers: 1, projects: [] } as any;
+
+    reporter.onBegin(config, { allTests: () => [] } as any);
+
+    // Within the limit, then two past it.
+    reporter.onTestEnd(mockTest as any, mockResult as any);
+    reporter.onTestEnd(mockTest as any, mockResult as any);
+    reporter.onTestEnd(mockTest as any, mockResult as any);
+
+    expect(mockExit).not.toHaveBeenCalled();
+
+    await reporter.onEnd({ status: 'failed' } as any);
+
+    // Only the failure inside the limit produced a detail block. The write is
+    // queued behind an async mkdir, so it lands once onEnd drains pending ops.
+    expect(fs.promises.writeFile).toHaveBeenCalledTimes(1);
+
+    const output = await streamToString(outputStream);
+
+    // Announced once rather than once per suppressed failure.
+    expect(output.match(/Max failures \(1\) reached/g)).toHaveLength(1);
+    // Both past-limit failures are still accounted for.
+    expect(output).toContain('<overflow_warning suppressed="2">');
+    // The run was not aborted, so the warning must not claim it was.
+    expect(output).not.toContain('Execution aborted');
+    expect(output).toContain('Further failure details were suppressed');
+  });
+
+  it('checks custom hint patterns before the built-in ones', async () => {
+    reporter = new AgenticReporter({
+      outputStream,
+      hintPatterns: [
+        { pattern: /Test failed/i, hint: 'Custom hint for this suite.', type: 'unknown' },
+      ],
+    });
+    const config = { workers: 1, projects: [] } as any;
+
+    reporter.onBegin(config, { allTests: () => [] } as any);
+    reporter.onTestEnd(mockTest as any, mockResult as any);
+
+    const output = await streamToString(outputStream);
+    expect(output).toContain('Custom hint for this suite.');
   });
 
   it('deletes existing failure report and snapshot when test passes', async () => {

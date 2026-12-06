@@ -44,10 +44,11 @@ export default defineConfig({
 | `manifestPath`               | string         | -       | Custom run manifest path; see [Run Manifest](#run-manifest) |
 | `checkPreviousReports`       | boolean        | false   | Prompt to continue if previous failures exist |
 | `previousReportsPolicy`      | string         | prompt  | `prompt`, `warn`, `fail`, or `ignore`         |
-| `exitOnExceedingMaxFailures` | boolean        | false   | Stop execution when max failures reached      |
+| `exitOnExceedingMaxFailures` | boolean        | true    | Abort when `maxFailures` is exceeded; when false the run continues with further failure details suppressed |
 | `progressInterval`           | number/boolean | 60000   | Interval in ms to emit an XML progress update |
 | `outputStream`               | WritableStream | stdout  | Custom output stream                          |
 | `getReproduceCommand`        | function       | -       | Custom callback to generate reproduce command |
+| `hintPatterns`               | HintPattern[]  | -       | Error patterns checked before the built-in ones |
 
 ### Custom Reproduce Command
 
@@ -65,6 +66,27 @@ export default defineConfig({
       },
     }),
   ],
+});
+```
+
+### Custom Hint Patterns
+
+`hintPatterns` are evaluated before the built-in patterns and the first match wins,
+so they can override the default hint or error type for your codebase.
+
+```typescript
+import { defineConfig } from '@playwright/test';
+import { agenticReporter } from '@looted/agentic-reporter';
+import type { HintPattern } from '@looted/agentic-reporter';
+
+const internalFlake: HintPattern = {
+  pattern: /ECONNRESET.*internal-service/i,
+  hint: 'Internal service dropped the connection. A retry is expected.',
+  type: 'network',
+};
+
+export default defineConfig({
+  reporter: [agenticReporter({ hintPatterns: [internalFlake] })],
 });
 ```
 
