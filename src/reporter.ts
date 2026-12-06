@@ -220,6 +220,7 @@ class AgenticReporter implements Reporter {
     }
 
     const failureId = sanitizeId(test.titlePath().join('_'));
+    const testId = this.getTestId(test, failureId);
 
     if (result.status === 'passed') {
       if (result.retry === 0) {
@@ -229,11 +230,17 @@ class AgenticReporter implements Reporter {
         // Passed on retry -> Flaky
         this.flakyCount++;
         // If we previously counted this as a failure (due to incorrect suppression),
-        // we should correct the stats now that it has passed.
+        // we should correct the stats now that it has passed. A flaky test is not a
+        // failure, so it must also leave `failedTests` — that array is kept in sync
+        // with `failed` so consumers can reconcile the manifest.
         const previousFailures = this.failedTestIdCounts.get(failureId) || 0;
         if (previousFailures > 0) {
           this.failureCount -= previousFailures;
           this.failedTestIdCounts.delete(failureId);
+          const recordedIndex = this.failedTestIds.indexOf(testId);
+          if (recordedIndex !== -1) {
+            this.failedTestIds.splice(recordedIndex, 1);
+          }
         }
 
         // We want to report flaky tests as failures so AI knows what went wrong.
@@ -245,6 +252,8 @@ class AgenticReporter implements Reporter {
             (r) => r.status === 'failed' || r.status === 'timedOut' || r.status === 'interrupted'
           );
         if (failedResult) {
+          // Diagnostic output only: a flaky test recovered, so it is deliberately
+          // not recorded in `failedTests`.
           this.emitFailure(test, failedResult, failureId);
         }
       }
@@ -263,6 +272,9 @@ class AgenticReporter implements Reporter {
     this.failureCount++;
     const current = this.failedTestIdCounts.get(failureId) || 0;
     this.failedTestIdCounts.set(failureId, current + 1);
+    // Record the identity before the overflow guard: the test did fail, only its
+    // verbose detail block is suppressed.
+    this.failedTestIds.push(testId);
 
     // Overflow Guard: stop emitting details if too many failures
     if (this.failureCount > this.options.maxFailures) {
@@ -272,6 +284,11 @@ class AgenticReporter implements Reporter {
       );
       // Clean exit
       this.printFooter('failed');
+      // Finalize the manifest before leaving the process, otherwise it stays frozen
+      // at the `onBegin` snapshot with every counter at zero.
+      if (this.options.enableDetailedReport) {
+        this.writeRunManifest('failed');
+      }
       process.exit(1);
     }
 
@@ -329,7 +346,9 @@ class AgenticReporter implements Reporter {
     const failureSource = this.classifyFailureSource(errorMessage, error?.stack ?? '');
     let detailsPath: string | undefined;
 
-    this.failedTestIds.push(testId);
+    // NOTE: identity bookkeeping lives in `onTestEnd`, not here. `emitFailure` is
+    // also used to surface diagnostics for flaky tests, which must not be recorded
+    // as failures.
 
     const reproduceCommand = this.options.getReproduceCommand
       ? this.options.getReproduceCommand({

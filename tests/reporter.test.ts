@@ -124,6 +124,73 @@ describe('AgenticReporter', () => {
     });
   });
 
+  it('records failed identities but excludes flaky tests from failedTests', async () => {
+    reporter.onBegin(createConfig(), createSuite([mockTest]));
+
+    // A genuine failure on its final attempt.
+    reporter.onTestEnd(mockTest as any, mockResult as any);
+
+    // A flaky test: fails, then passes on retry.
+    const flakyTest = {
+      ...mockTest,
+      id: 'flaky-test-id',
+      retries: 1,
+      titlePath: () => ['', 'chromium', 'example.spec.ts', 'flaky test'],
+      results: [
+        {
+          status: 'failed',
+          error: { message: 'Failed on first try' },
+          attachments: [],
+          stdout: [],
+          stderr: [],
+          duration: 100,
+          retry: 0,
+        },
+        { status: 'passed', attachments: [], stdout: [], stderr: [], duration: 100, retry: 1 },
+      ],
+    };
+    reporter.onTestEnd(flakyTest as any, { status: 'passed', retry: 1 } as any);
+
+    await reporter.onEnd({ status: 'failed' } as unknown as Parameters<AgenticReporter['onEnd']>[0]);
+
+    const manifest = lastManifest();
+    expect(manifest).toMatchObject({
+      failed: 1,
+      passed: 0,
+      failedTests: [sanitizeId(mockTest.titlePath().join('_'))],
+    });
+    expect(manifest?.failedTests).not.toContain('flaky-test-id');
+  });
+
+  it('finalizes the manifest when maxFailures is exceeded', () => {
+    reporter = new AgenticReporter({
+      outputStream,
+      enableDetailedReport: true,
+      maxFailures: 1,
+    });
+
+    const otherTest = {
+      ...mockTest,
+      title: 'second failure',
+      titlePath: () => ['tests', 'other.spec.ts', 'second failure'],
+    };
+
+    reporter.onBegin(createConfig(), createSuite([mockTest, otherTest]));
+    reporter.onTestEnd(mockTest as any, mockResult as any);
+    reporter.onTestEnd(otherTest as any, mockResult as any);
+
+    expect(mockExit).toHaveBeenCalledWith(1);
+
+    const manifest = lastManifest();
+    expect(manifest).toMatchObject({
+      status: 'failed',
+      failed: 2,
+      suppressed: 1,
+    });
+    // `failed` and `failedTests.length` must agree even on the overflow path.
+    expect(manifest?.failedTests).toHaveLength(2);
+  });
+
   it('uses project outputDir and test-results fallback for manifests', () => {
     reporter.onBegin(
       {
@@ -957,6 +1024,16 @@ function createSuite(tests: unknown[]): Parameters<AgenticReporter['onBegin']>[1
   return {
     allTests: () => tests,
   } as unknown as Parameters<AgenticReporter['onBegin']>[1];
+}
+
+/** Reads the most recent run-manifest write made to the default mocked outputDir. */
+function lastManifest(): Record<string, unknown> | undefined {
+  const manifestPath = path.join('test-results-mock', 'agentic-run-manifest.json');
+  const writes = vi
+    .mocked(fs.writeFileSync)
+    .mock.calls.filter(([filePath]) => filePath === manifestPath)
+    .map(([, content]) => JSON.parse(String(content)) as Record<string, unknown>);
+  return writes.at(-1);
 }
 
 function writeMockInput(buffer: NodeJS.ArrayBufferView, value: string): void {
