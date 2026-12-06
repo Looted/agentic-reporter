@@ -131,6 +131,7 @@ class AgenticReporter implements Reporter {
   private readonly failedTestIds: string[] = [];
   private readonly flakyTestIds: string[] = [];
   private existingReports = new Set<string>();
+  private existingSnapshots = new Set<string>();
   private pendingFileOps: Promise<void>[] = [];
   private failedTestIdCounts = new Map<string, number>();
   private totalTestsCount = 0;
@@ -235,7 +236,7 @@ class AgenticReporter implements Reporter {
     if (result.status === 'passed') {
       if (result.retry === 0) {
         this.passedCount++;
-        this.deleteFailureReport(test, failureId);
+        this.deleteFailureReport(failureId);
       } else {
         // Passed on retry -> Flaky
         this.flakyCount++;
@@ -619,6 +620,8 @@ class AgenticReporter implements Reporter {
       for (const file of files) {
         if (file.endsWith('-details.xml')) {
           this.existingReports.add(file);
+        } else if (file.endsWith('-snapshot.html')) {
+          this.existingSnapshots.add(file);
         }
       }
     } catch {
@@ -726,21 +729,28 @@ ${failureList}
   }
 
   /** Delete failure report for a passing test */
-  private deleteFailureReport(test: TestCase, failureId: string): void {
+  private deleteFailureReport(failureId: string): void {
     if (!this.options.enableDetailedReport) return;
 
     const detailsFileName = `${failureId}-details.xml`;
-    const detailsFullPath = path.join(this.outputDir, detailsFileName);
     const snapshotFileName = `${failureId}-snapshot.html`;
-    const snapshotFullPath = path.join(this.outputDir, snapshotFileName);
 
-    this.existingReports.delete(detailsFileName);
+    // Only unlink files we know exist. `scanExistingReports` seeds both sets at
+    // onBegin and successful writes add to them, so without this guard a green
+    // run queues two failing syscalls for every single passing test.
+    if (this.existingReports.has(detailsFileName)) {
+      this.existingReports.delete(detailsFileName);
+      this.pendingFileOps.push(
+        fs.promises.unlink(path.join(this.outputDir, detailsFileName)).catch(() => {})
+      );
+    }
 
-    // We explicitly delete rather than checking existingReports
-    // because reports might be present from a completely different prior run
-    // without having been tracked, or from the same run before existingReports was synced.
-    this.pendingFileOps.push(fs.promises.unlink(detailsFullPath).catch(() => {}));
-    this.pendingFileOps.push(fs.promises.unlink(snapshotFullPath).catch(() => {}));
+    if (this.existingSnapshots.has(snapshotFileName)) {
+      this.existingSnapshots.delete(snapshotFileName);
+      this.pendingFileOps.push(
+        fs.promises.unlink(path.join(this.outputDir, snapshotFileName)).catch(() => {})
+      );
+    }
   }
 }
 

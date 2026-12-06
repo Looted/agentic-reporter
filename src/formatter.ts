@@ -28,6 +28,17 @@ export function escapeXml(str: string): string {
 }
 
 /**
+ * Make text safe to embed in a CDATA section.
+ *
+ * `]]>` terminates a CDATA section, so an error message, stack frame or captured
+ * log containing it would silently truncate the document. Splitting the sequence
+ * into two adjacent sections preserves the payload verbatim.
+ */
+export function escapeCdata(text: string): string {
+  return text.replace(/\]\]>/g, ']]]]><![CDATA[>');
+}
+
+/**
  * FNV-1a 32-bit hash implementation.
  * Faster than crypto.createHash('sha1') for short strings and sufficient for collision avoidance.
  */
@@ -114,7 +125,11 @@ export function buildMarkdownContext(context: FailureContext, options: ResolvedO
   }
 
   if (context.logs) {
-    lines.push(`**Console Logs (last ${options.maxLogLines}):**`);
+    lines.push(
+      options.maxLogLines === Infinity
+        ? '**Console Logs:**'
+        : `**Console Logs (last ${options.maxLogLines}):**`
+    );
     lines.push('```text');
     lines.push(context.logs);
     lines.push('```');
@@ -171,7 +186,7 @@ export function formatFailure(context: FailureContext, options: ResolvedOptions)
     <full_title_path>${escapeXml(fullTitlePath)}</full_title_path>
     <failure_source phase="${failureSource.phase}">${escapeXml(failureSource.summary)}</failure_source>
     <context_markdown><![CDATA[
-${markdown}
+${escapeCdata(markdown)}
     ]]></context_markdown>
     <reproduce_command>${escapeXml(context.reproduceCommand)}</reproduce_command>${serverTag}${snapshotTag}${detailsTag}
   </failure>`;

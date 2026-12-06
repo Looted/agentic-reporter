@@ -4,12 +4,16 @@ import fs from 'fs';
 /**
  * Extracts the last HTML snapshot from a Playwright trace.zip file.
  * Returns the path to the extracted file, or undefined if not found.
+ *
+ * Every archive, read stream and write stream gets an error handler, and every
+ * path settles the promise. `onEnd` awaits these operations, so a single
+ * unsettled promise hangs the whole test run.
  */
 export async function extractHtmlSnapshot(
   zipPath: string,
   outputPath: string
 ): Promise<string | undefined> {
-  return new Promise((resolve, _reject) => {
+  return new Promise((resolve) => {
     yauzl.open(zipPath, { lazyEntries: true }, (err, zipfile) => {
       if (err || !zipfile) {
         return resolve(undefined);
@@ -35,22 +39,42 @@ export async function extractHtmlSnapshot(
         if (!bestSnapshotEntry) {
           return resolve(undefined);
         }
+        const target = bestSnapshotEntry;
+        let extracting = false;
 
         // Reopen to extract the best one
-        yauzl.open(zipPath, { lazyEntries: true }, (err, zipfile2) => {
-          if (err || !zipfile2) {
+        yauzl.open(zipPath, { lazyEntries: true }, (err2, zipfile2) => {
+          if (err2 || !zipfile2) {
             return resolve(undefined);
           }
 
+          // `end` covers the case where the tracked entry was never matched,
+          // and `error` covers an archive that fails to read. Without either,
+          // neither this promise nor the run it blocks can ever complete.
+          // Once extraction starts the stream outcomes are authoritative, so
+          // `end` must not be allowed to preempt them.
+          zipfile2.on('end', () => {
+            if (!extracting) resolve(undefined);
+          });
+          zipfile2.on('error', () => resolve(undefined));
+
           zipfile2.readEntry();
           zipfile2.on('entry', (entry: yauzl.Entry) => {
-            if (entry.fileName === bestSnapshotEntry!.fileName) {
-              zipfile2.openReadStream(entry, (err, readStream) => {
-                if (err || !readStream) {
+            if (entry.fileName === target.fileName) {
+              extracting = true;
+              zipfile2.openReadStream(entry, (err3, readStream) => {
+                if (err3 || !readStream) {
                   zipfile2.close();
                   return resolve(undefined);
                 }
                 const writeStream = fs.createWriteStream(outputPath);
+                // `.pipe()` does not forward source errors to the destination,
+                // so the read stream needs its own handler.
+                readStream.on('error', () => {
+                  writeStream.destroy();
+                  zipfile2.close();
+                  resolve(undefined);
+                });
                 readStream.pipe(writeStream);
                 writeStream.on('finish', () => {
                   zipfile2.close();

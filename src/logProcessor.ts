@@ -29,7 +29,9 @@ export function getConsoleLogs(result: TestResult, maxLines: number, maxChars: n
 
     let output = buffer.join('\n');
     if (output.length > maxChars) {
-      output = output.slice(0, maxChars) + '\n[...truncated]';
+      // Keep the tail: the most recent output is what matters when diagnosing a
+      // failure, so drop from the head and say so up front.
+      output = '[...truncated]\n' + output.slice(-maxChars);
     }
     return output;
   }
@@ -84,10 +86,10 @@ export function getConsoleLogs(result: TestResult, maxLines: number, maxChars: n
     orderedBuffer = buffer.slice(start).concat(buffer.slice(0, start));
   }
 
-  // Truncate if too long (maxChars)
+  // Truncate if too long (maxChars), keeping the tail
   let output = orderedBuffer.join('\n');
   if (output.length > maxChars) {
-    output = output.slice(0, maxChars) + '\n[...truncated]';
+    output = '[...truncated]\n' + output.slice(-maxChars);
   }
 
   return output;
@@ -114,7 +116,8 @@ export function truncateLogs(logs: string, maxLines: number, maxChars: number): 
 
   let output = lines.join('\n');
   if (!isInfiniteChars && output.length > maxChars) {
-    output = output.slice(0, maxChars) + '\n[...truncated]';
+    // Keep the tail, matching the line truncation above.
+    output = '[...truncated]\n' + output.slice(-maxChars);
   }
 
   return output;
