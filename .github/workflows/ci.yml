@@ -28,7 +28,10 @@ jobs:
         run: npm run lint
 
       - name: Test
-        run: npm test
+        # `npm run coverage` runs the same suite as `npm test` and additionally
+        # enforces the 100% thresholds in vitest.config.ts. Running both would
+        # execute the suite twice, so the coverage run replaces the plain one.
+        run: npm run coverage
 
       - name: Build
         run: npm run build
