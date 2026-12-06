@@ -32,6 +32,7 @@ import type {
   Suite,
   TestCase,
   TestResult,
+  TestStep,
   FullResult,
 } from '@playwright/test/reporter';
 import * as path from 'path';
@@ -41,6 +42,7 @@ import type {
   AgenticReporterOptions,
   ResolvedOptions,
   FailureContext,
+  FailurePhase,
   FailureSource,
 } from './types';
 import { classifyError } from './hints';
@@ -70,6 +72,45 @@ const DEFAULTS: ResolvedOptions = {
   exitOnExceedingMaxFailures: false,
   progressInterval: 60000,
   outputStream: process.stdout,
+};
+
+/**
+ * The phases this reporter can classify a failure into.
+ *
+ * `data_setup` is deliberately excluded. The only things that used to reach it
+ * were the substrings `'seed'`, `'test data'` and `'duplicate annotations'`
+ * matched anywhere in the error text or stack — and `'duplicate annotations'` in
+ * particular is a Playwright-internal error about duplicate annotations, which
+ * has nothing to do with seed data. Nothing structural distinguishes a seed
+ * failure from any other setup failure, so the variant stays in the public
+ * `FailurePhase` type for consumers that set it, and out of this table.
+ */
+type ClassifiablePhase = Exclude<FailurePhase, 'data_setup'>;
+
+/**
+ * Playwright tags every step with a built-in `category`. Three of them name a
+ * phase a failure can come from; the rest are code the test itself wrote.
+ *
+ * - `hook` — `beforeAll` / `beforeEach` / `afterAll` / `afterEach`
+ * - `fixture` — fixture setup and teardown
+ * - `expect` — an `expect()` call
+ *
+ * `pw:api`, `test.step` and `test.attach` are all the test's own code, so they
+ * mean `runtime`. Anything unrecognised is treated the same way: a category we
+ * do not know is not evidence of a phase we do know.
+ */
+const STEP_PHASES: Record<string, ClassifiablePhase> = {
+  hook: 'setup',
+  fixture: 'setup',
+  expect: 'assertion',
+};
+
+/** Summary used when the step title carries nothing to add. */
+const PHASE_SUMMARIES: Record<ClassifiablePhase, string> = {
+  setup: 'setup hook',
+  assertion: 'assertion failure',
+  runtime: 'test runtime',
+  unknown: 'unknown failure source',
 };
 
 /**
@@ -355,7 +396,7 @@ class AgenticReporter implements Reporter {
     const projectName = this.getProjectName(test);
     const testId = this.getTestId(test, failureId);
     const fullTitlePath = test.titlePath().join(' › ');
-    const failureSource = this.classifyFailureSource(errorMessage, error?.stack ?? '');
+    const failureSource = this.classifyFailureSource(result);
     let detailsPath: string | undefined;
 
     // NOTE: identity bookkeeping lives in `onTestEnd`, not here. `emitFailure` is
@@ -503,26 +544,90 @@ class AgenticReporter implements Reporter {
     return 'attachment';
   }
 
-  private classifyFailureSource(errorMessage: string, stack: string): FailureSource {
-    const text = `${errorMessage}\n${stack}`.toLowerCase();
-    if (text.includes('beforeeach')) {
-      return { phase: 'setup', summary: 'beforeEach hook setup' };
+  /**
+   * Works out which phase a failure came from.
+   *
+   * This used to substring-match the error message and stack for `'beforeeach'`,
+   * `'fixture'`, `'seed'`, `'to be'` and `'locator'`. Those produced confident
+   * wrong answers: `'to be'` matches any prose containing those two words,
+   * `'fixture'` matches a stack frame that merely *mentions* a fixture, and a
+   * file path containing `seed` was enough to relabel a runtime error as a data
+   * problem.
+   *
+   * Playwright already knows the answer. Every step carries a built-in
+   * `category`, and a failure is attached to every step on the path from the
+   * failing step up to the root — so the deepest step carrying *this* error is
+   * the origin, and its category names the phase.
+   */
+  private classifyFailureSource(result: TestResult): FailureSource {
+    const steps = result.steps;
+
+    if (!steps || steps.length === 0) {
+      // Nothing ran far enough to record a step: an import error, or a failure
+      // before the test body started. Guessing from the message is what got us
+      // here; saying so is better.
+      return { phase: 'unknown', summary: PHASE_SUMMARIES.unknown };
     }
-    if (text.includes('before hooks') || text.includes('fixture')) {
-      return { phase: 'setup', summary: 'setup hook' };
+
+    const error = result.error;
+    const message = error?.message ?? error?.value;
+    // With no message there is nothing to correlate a step against, and
+    // matching on the empty string would latch onto whichever step happened to
+    // carry an error with no message of its own.
+    const origin = message ? this.findFailureOrigin(steps, message) : undefined;
+
+    if (!origin) {
+      // Steps were recorded but none carries this error. The test body threw
+      // outside any step, or the run timed out mid-step. Both are runtime.
+      return { phase: 'runtime', summary: PHASE_SUMMARIES.runtime };
     }
-    if (
-      text.includes('seed') ||
-      text.includes('duplicate annotations') ||
-      text.includes('test data')
-    ) {
-      return { phase: 'data_setup', summary: 'seed failure in test data setup' };
+
+    // `hasOwn` rather than a plain index: `category` comes from outside this
+    // module, and a plain object also answers for `constructor`, `toString` and
+    // the rest of `Object.prototype`. An inherited hit would hand back a
+    // function instead of `undefined`, and the `?? 'runtime'` below would not
+    // catch it.
+    const phase = Object.hasOwn(STEP_PHASES, origin.category)
+      ? STEP_PHASES[origin.category]
+      : 'runtime';
+
+    // A setup step's title is the useful part — it says *which* hook or
+    // fixture, which no fixed string can. A blank title says nothing, so the
+    // generic summary is the better answer; a padded one must not leak its
+    // padding into the XML.
+    const title = (origin.title ?? '').trim();
+    if (phase === 'setup' && title) {
+      return { phase, summary: title };
     }
-    if (text.includes('expect(') || text.includes('to be') || text.includes('locator')) {
-      return { phase: 'assertion', summary: 'assertion failure' };
+
+    return { phase, summary: PHASE_SUMMARIES[phase] };
+  }
+
+  /**
+   * The innermost step whose error is the one being reported.
+   *
+   * A failure is attached to every step on the path from the failing step up to
+   * the root, so the answer is the *deepest* match — which is what searching
+   * each step's children before the step itself buys. An outer wrapper must not
+   * win over what it wraps.
+   *
+   * Two siblings carrying the same message is not something Playwright produces,
+   * so which one wins between them is arbitrary and is deliberately not
+   * asserted.
+   */
+  private findFailureOrigin(steps: TestStep[], message: string): TestStep | undefined {
+    for (const step of steps) {
+      const nested = step.steps ? this.findFailureOrigin(step.steps, message) : undefined;
+      if (nested) return nested;
+
+      // `value` is what Playwright records when anything other than an Error was
+      // thrown, in which case there is no `message` to compare.
+      if (step.error && (step.error.message ?? step.error.value) === message) {
+        return step;
+      }
     }
-    if (text.trim()) return { phase: 'runtime', summary: 'test runtime' };
-    return { phase: 'unknown', summary: 'unknown failure source' };
+
+    return undefined;
   }
 
   private getTestId(test: TestCase, fallback: string): string {
