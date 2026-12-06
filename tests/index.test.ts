@@ -3,23 +3,32 @@ import * as pkg from '../src/index';
 import { agenticReporter } from '../src/index';
 
 describe('agenticReporter helper', () => {
-  it('returns the correct tuple with default options', () => {
-    const result = agenticReporter();
-    expect(result).toEqual(['@looted/agentic-reporter', {}]);
+  // The helper resolves this package's reporter module to an absolute path so
+  // that aliased installs, renamed forks and strict node_modules layouts all
+  // work. Under vitest `require` is a stub that cannot resolve, so every test
+  // here necessarily takes the fallback branch; the absolute-path branch is
+  // what runs in a real install.
+  const PACKAGE_NAME = '@looted/agentic-reporter';
+
+  it('returns a tuple of the reporter module and the options', () => {
+    const [reporter, options] = agenticReporter();
+    expect(typeof reporter).toBe('string');
+    expect(reporter.length).toBeGreaterThan(0);
+    expect(options).toEqual({});
   });
 
-  it('returns the correct tuple with provided options', () => {
+  it('passes the supplied options through by reference', () => {
     const options = {
       maxFailures: 10,
       includeAttachments: false,
     };
-    const result = agenticReporter(options);
-    expect(result).toEqual(['@looted/agentic-reporter', options]);
+    const [reporter, passed] = agenticReporter(options);
+    expect(typeof reporter).toBe('string');
+    expect(passed).toBe(options);
   });
 
-  it('accepts empty options', () => {
-      const result = agenticReporter({});
-      expect(result).toEqual(['@looted/agentic-reporter', {}]);
+  it('falls back to the package name when the module cannot be resolved', () => {
+    expect(agenticReporter()[0]).toBe(PACKAGE_NAME);
   });
 });
 
