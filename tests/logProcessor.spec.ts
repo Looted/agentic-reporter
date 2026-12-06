@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { getConsoleLogs } from '../src/logProcessor';
+import { getConsoleLogs, truncateLogs } from '../src/logProcessor';
 import type { TestResult } from '@playwright/test/reporter';
 
 describe('getConsoleLogs', () => {
@@ -94,5 +94,49 @@ describe('getConsoleLogs', () => {
     const result = createResult(['A\n', 'B\n', 'C\n'], ['D\n', 'E\n']);
     const output = getConsoleLogs(result, 2, 100);
     expect(output).toBe('D\nE');
+  });
+
+  it('decodes Buffer chunks when maxLines is infinite', () => {
+    const result = createResult([Buffer.from('buf1\n')], [Buffer.from('buf2\n')]);
+    const output = getConsoleLogs(result, Infinity, 100);
+    expect(output).toBe('buf1\nbuf2');
+  });
+
+  it('truncates to the tail when maxLines is infinite', () => {
+    const result = createResult(['12345\n', '67890\n'], []);
+    const output = getConsoleLogs(result, Infinity, 8);
+    // Same tail-keeping rule as the finite path.
+    expect(output).toBe('[...truncated]\n45\n67890');
+  });
+});
+
+describe('truncateLogs', () => {
+  it('returns nothing when maxLines is zero', () => {
+    expect(truncateLogs('a\nb\nc', 0, 100)).toBe('');
+  });
+
+  it('keeps the last maxLines lines', () => {
+    expect(truncateLogs('a\nb\nc\nd', 2, 100)).toBe('c\nd');
+  });
+
+  it('keeps every line when maxLines is infinite', () => {
+    expect(truncateLogs('a\nb\nc\nd', Infinity, 100)).toBe('a\nb\nc\nd');
+  });
+
+  it('keeps the last maxChars characters', () => {
+    expect(truncateLogs('abcdef', 10, 3)).toBe('[...truncated]\ndef');
+  });
+
+  it('keeps every character when maxChars is infinite', () => {
+    expect(truncateLogs('abcdef', 10, Infinity)).toBe('abcdef');
+  });
+
+  it('leaves short input untouched', () => {
+    expect(truncateLogs('abc', 10, 100)).toBe('abc');
+  });
+
+  it('applies both limits at once', () => {
+    // Lines are cut first, then characters: 'bbbb\ncccc' sliced to its last 3.
+    expect(truncateLogs('aaaa\nbbbb\ncccc', 2, 3)).toBe('[...truncated]\nccc');
   });
 });

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { classifyError } from '../src/hints';
+import { classifyError, DEFAULT_HINT_PATTERNS } from '../src/hints';
 
 describe('classifyError', () => {
   it('classifies timeout errors', () => {
@@ -33,5 +33,57 @@ describe('classifyError', () => {
     const { type, hint } = classifyError('Something random happened', customPatterns);
     expect(type).toBe('custom');
     expect(hint).toBe('Custom hint');
+  });
+
+  // Custom patterns take precedence, but only when they match. Without a
+  // non-matching case the precedence rule is untested: making the guard
+  // unconditional would still pass, because the one pattern supplied happens
+  // to match.
+  it('falls through to the default patterns when a custom pattern does not match', () => {
+    const customPatterns = [
+      { pattern: /nothing-matches-this/i, hint: 'Custom hint', type: 'custom' as any },
+    ];
+
+    const { type, hint } = classifyError('Timeout 5000ms exceeded.', customPatterns);
+
+    expect(type).toBe('timeout');
+    expect(hint).not.toBe('Custom hint');
+  });
+});
+
+describe('DEFAULT_HINT_PATTERNS', () => {
+  // The declared data has to be sane on its own terms. An emptied hint still
+  // classifies correctly and still satisfies the return type, while telling the
+  // agent nothing — invisible to any test that only checks `type`.
+  it('declares a non-empty hint and a known type for every pattern', () => {
+    const knownTypes = ['timeout', 'assertion', 'network', 'interrupted'];
+
+    for (const { hint, type } of DEFAULT_HINT_PATTERNS) {
+      expect(hint.trim().length).toBeGreaterThan(0);
+      expect(knownTypes).toContain(type);
+    }
+  });
+
+  // Every pattern must actually fire on a realistic message. The multi-part
+  // patterns deliberately keep a gap wider than one character between their
+  // halves, so tightening `.*` to `.` is caught instead of silently accepted.
+  it.each([
+    ['Timeout 5000ms exceeded.', 'timeout'],
+    ['waitfor the selector to appear', 'timeout'],
+    ['locator.click: Element is not clickable', 'timeout'],
+    ['expect(received).toBe(expected)', 'assertion'],
+    ['expected a number, received a string', 'assertion'],
+    ['toBeVisible check failed', 'assertion'],
+    ['toHaveUrl mismatch', 'assertion'],
+    ['500 Internal Server Error', 'network'],
+    ['401 Unauthorized', 'network'],
+    ['404 Not Found', 'network'],
+    ['fetch request failed to load', 'network'],
+    ['Test was interrupted by the user', 'interrupted'],
+  ] as const)('classifies %j as %s with a non-empty hint', (message, expectedType) => {
+    const { type, hint } = classifyError(message);
+
+    expect(type).toBe(expectedType);
+    expect(hint.trim().length).toBeGreaterThan(0);
   });
 });
