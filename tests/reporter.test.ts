@@ -157,9 +157,89 @@ describe('AgenticReporter', () => {
     expect(manifest).toMatchObject({
       failed: 1,
       passed: 0,
+      // AC1: one test failed then passed -> flaky count and identity recorded.
+      flaky: 1,
+      flakyTests: ['flaky-test-id'],
       failedTests: [sanitizeId(mockTest.titlePath().join('_'))],
     });
     expect(manifest?.failedTests).not.toContain('flaky-test-id');
+  });
+
+  it('writes the manifest to a custom relative path', () => {
+    reporter = new AgenticReporter({
+      outputStream,
+      enableDetailedReport: true,
+      manifestPath: 'lanes/lane-1.json',
+    });
+
+    reporter.onBegin(createConfig(), createSuite([mockTest]));
+
+    expect(fs.writeFileSync).toHaveBeenCalledWith(
+      path.join('test-results-mock', 'lanes/lane-1.json'),
+      expect.any(String)
+    );
+  });
+
+  it('substitutes the active project into manifestPath', () => {
+    reporter = new AgenticReporter({
+      outputStream,
+      enableDetailedReport: true,
+      manifestPath: 'agentic-run-manifest.{project}.json',
+    });
+
+    reporter.onBegin(createConfig(), createSuite([mockTest]));
+
+    expect(fs.writeFileSync).toHaveBeenCalledWith(
+      path.join('test-results-mock', 'agentic-run-manifest.chromium.json'),
+      expect.any(String)
+    );
+  });
+
+  it('writes the manifest to an absolute manifestPath', () => {
+    reporter = new AgenticReporter({
+      outputStream,
+      enableDetailedReport: true,
+      manifestPath: '/tmp/lanes/a.json',
+    });
+
+    reporter.onBegin(createConfig(), createSuite([mockTest]));
+
+    expect(fs.writeFileSync).toHaveBeenCalledWith('/tmp/lanes/a.json', expect.any(String));
+  });
+
+  it('prefers the active project from the suite over the config', () => {
+    // `config.projects` lists every project defined in playwright.config.ts,
+    // even when `--project=firefox` selected only one of them.
+    reporter.onBegin(
+      {
+        workers: 1,
+        projects: [{ name: 'chromium' }, { name: 'firefox' }],
+        outputDir: 'test-results-mock',
+      } as unknown as Parameters<AgenticReporter['onBegin']>[0],
+      {
+        allTests: () => [],
+        suites: [{ project: () => ({ name: 'firefox' }) }],
+      } as unknown as Parameters<AgenticReporter['onBegin']>[1]
+    );
+
+    expect(lastManifest()?.project).toBe('firefox');
+  });
+
+  it('reads stale-artifact warnings from the configured manifest path', () => {
+    vi.mocked(fs.existsSync).mockReturnValue(true);
+    vi.mocked(fs.readdirSync).mockReturnValue(['old-details.xml'] as any);
+    reporter = new AgenticReporter({
+      outputStream,
+      enableDetailedReport: true,
+      manifestPath: 'lane.json',
+    });
+
+    reporter.onBegin(createConfig(), createSuite([mockTest]));
+
+    expect(fs.readFileSync).toHaveBeenCalledWith(
+      path.join('test-results-mock', 'lane.json'),
+      'utf-8'
+    );
   });
 
   it('finalizes the manifest when maxFailures is exceeded', () => {
@@ -1023,6 +1103,7 @@ function createConfig(): Parameters<AgenticReporter['onBegin']>[0] {
 function createSuite(tests: unknown[]): Parameters<AgenticReporter['onBegin']>[1] {
   return {
     allTests: () => tests,
+    suites: [],
   } as unknown as Parameters<AgenticReporter['onBegin']>[1];
 }
 

@@ -100,6 +100,7 @@ function resolveOptions(options: AgenticReporterOptions = {}): ResolvedOptions {
     progressInterval: options.progressInterval ?? DEFAULTS.progressInterval,
     outputStream: options.outputStream ?? DEFAULTS.outputStream,
     getReproduceCommand: options.getReproduceCommand,
+    manifestPath: options.manifestPath,
   };
 
   // Runtime validation
@@ -128,6 +129,7 @@ class AgenticReporter implements Reporter {
   private outputDir = 'test-results';
   private readonly runId = `agentic-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   private readonly failedTestIds: string[] = [];
+  private readonly flakyTestIds: string[] = [];
   private existingReports = new Set<string>();
   private pendingFileOps: Promise<void>[] = [];
   private failedTestIdCounts = new Map<string, number>();
@@ -155,8 +157,16 @@ class AgenticReporter implements Reporter {
       this.workingServerUrl = config.projects[0].use.baseURL;
     }
 
-    // Get project name from first project if available
-    if (config.projects.length > 0) {
+    // Resolve the active project from the suite, not the config. `config.projects`
+    // lists every project defined in playwright.config.ts regardless of which ones
+    // `--project=...` selected, so it always reports the first defined project.
+    const activeProjects = (suite.suites ?? [])
+      .map((projectSuite) => projectSuite.project()?.name)
+      .filter((name): name is string => Boolean(name));
+
+    if (activeProjects.length > 0) {
+      this.projectName = activeProjects[0];
+    } else if (config.projects.length > 0) {
       this.projectName = config.projects[0].name || 'chromium';
     }
 
@@ -242,6 +252,7 @@ class AgenticReporter implements Reporter {
             this.failedTestIds.splice(recordedIndex, 1);
           }
         }
+        this.flakyTestIds.push(testId);
 
         // We want to report flaky tests as failures so AI knows what went wrong.
         // We find the most recent failed result for this test.
@@ -535,7 +546,7 @@ class AgenticReporter implements Reporter {
   }
 
   private writeRunManifest(status: string): void {
-    const manifestPath = path.join(this.outputDir, 'agentic-run-manifest.json');
+    const manifestPath = this.resolveManifestPath();
     const manifest = {
       runId: this.runId,
       status,
@@ -544,19 +555,34 @@ class AgenticReporter implements Reporter {
       workers: this.workers,
       passed: this.passedCount,
       failed: this.failureCount,
+      failedTests: this.failedTestIds,
+      flaky: this.flakyCount,
+      flakyTests: this.flakyTestIds,
       skipped: this.skippedCount,
       suppressed: this.suppressedCount,
       durationMs: this.totalDuration,
-      failedTests: this.failedTestIds,
       writtenAt: new Date().toISOString(),
     };
 
     try {
-      fs.mkdirSync(this.outputDir, { recursive: true });
+      // The manifest may live outside the output directory (absolute manifestPath)
+      // or in a subdirectory of it, so create whatever directory it resolves to.
+      fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
       fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
     } catch (err) {
       console.warn(`[AgenticReporter] Failed to write run manifest to ${manifestPath}:`, err);
     }
+  }
+
+  /** Resolve where the run manifest is written, honouring the `manifestPath` option. */
+  private resolveManifestPath(): string {
+    const configured = this.options.manifestPath;
+    if (!configured) {
+      return path.join(this.outputDir, 'agentic-run-manifest.json');
+    }
+    // Sanitize so a `{project}` placeholder cannot escape the output directory.
+    const expanded = configured.replace(/\{project\}/g, this.projectName.replace(/[\\/]/g, '_'));
+    return path.isAbsolute(expanded) ? expanded : path.join(this.outputDir, expanded);
   }
 
   private scanExistingReports(): void {
@@ -576,7 +602,7 @@ class AgenticReporter implements Reporter {
 
   private warnAboutStaleArtifacts(): void {
     if (!fs.existsSync(this.outputDir)) return;
-    const manifestPath = path.join(this.outputDir, 'agentic-run-manifest.json');
+    const manifestPath = this.resolveManifestPath();
     if (!fs.existsSync(manifestPath)) return;
 
     try {

@@ -8,7 +8,7 @@ A high-density, token-efficient Playwright reporter designed for autonomous AI c
 - **Token Efficiency**: "Silence on Success" - passing tests emit nothing
 - **High-Signal**: Captures stack traces, console logs, attachments
 - **Artifact-Aware**: Classifies traces, screenshots, videos, snapshots, and missing paths
-- **Run Manifests**: Writes `agentic-run-manifest.json` to identify stale artifacts between runs
+- **Run Manifests**: Writes `agentic-run-manifest.json` with pass/fail/flaky counts and test identities, for stale-artifact detection and CI flake trending
 - **Overflow Protection**: Truncates after N failures to prevent context exhaustion
 - **Extensible**: Custom hint patterns and output streams
 
@@ -40,6 +40,8 @@ export default defineConfig({
 | `maxLogLines`                | number         | 5       | Console log lines                             |
 | `maxLogChars`                | number         | 500     | Max log characters                            |
 | `includeAttachments`         | boolean        | true    | Include trace/screenshot paths                |
+| `enableDetailedReport`       | boolean        | true    | Write per-failure detail files and the run manifest |
+| `manifestPath`               | string         | -       | Custom run manifest path; see [Run Manifest](#run-manifest) |
 | `checkPreviousReports`       | boolean        | false   | Prompt to continue if previous failures exist |
 | `previousReportsPolicy`      | string         | prompt  | `prompt`, `warn`, `fail`, or `ignore`         |
 | `exitOnExceedingMaxFailures` | boolean        | false   | Stop execution when max failures reached      |
@@ -65,6 +67,59 @@ export default defineConfig({
   ],
 });
 ```
+
+## Run Manifest
+
+When `enableDetailedReport` is on, the reporter writes a run manifest so that
+consumers have a durable record of a run — including on green runs, where stdout
+may not be retained.
+
+By default it is written to `<outputDir>/agentic-run-manifest.json`. Set
+`manifestPath` to keep several sequential invocations (different projects,
+`--grep` selections or worker counts) from overwriting each other:
+
+```typescript
+agenticReporter({ manifestPath: 'agentic-run-manifest.{project}.json' });
+```
+
+- Absolute paths are used as-is; relative paths resolve against the output directory.
+- `{project}` is replaced with the active project name.
+- The default file is unchanged, so single-invocation setups are unaffected.
+
+```json
+{
+  "runId": "agentic-m1n2g3-4f5a6b",
+  "status": "failed",
+  "project": "chromium",
+  "totalTests": 45,
+  "workers": 4,
+  "passed": 42,
+  "failed": 2,
+  "failedTests": ["e1a2b3c4"],
+  "flaky": 1,
+  "flakyTests": ["9z8y7x6w"],
+  "skipped": 0,
+  "suppressed": 0,
+  "durationMs": 14520,
+  "writtenAt": "2026-05-30T12:00:00.000Z"
+}
+```
+
+### Field notes
+
+| Field           | Meaning                                                            |
+| --------------- | ------------------------------------------------------------------ |
+| `status`        | `"running"` while in flight, then the final Playwright run status.  |
+| `project`       | The active project, taken from the test suite (not merely the first project defined in the config). For a multi-project run this names the first active project. |
+| `failed` / `failedTests`   | Failures on their final attempt. Always `failed === failedTests.length`. |
+| `flaky` / `flakyTests`     | Tests that failed and then passed on a retry. These are **not** also counted under `failed` / `failedTests`. |
+| `suppressed`    | Failures beyond the `maxFailures` ceiling, whose verbose detail XML was omitted. Their identities are still present in `failedTests`. |
+| `totalTests`    | Every test in the suite across all projects. It is not guaranteed to equal `passed + failed + skipped + flaky`, because intermediate retry attempts are not counted separately. |
+
+`failedTests` and `flakyTests` hold Playwright's `TestCase.id`, which is derived
+from the test file, title and project and is stable across runs. When a test has
+no id (older Playwright or a bare `TestCase`), the sanitized title path is used
+instead.
 
 ## Output Format
 
