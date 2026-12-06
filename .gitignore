@@ -24,6 +24,10 @@ playwright-report-*
 # Coverage
 coverage/
 
+# Mutation testing
+.stryker-tmp/
+reports/mutation/
+
 # IDE
 .vscode/
 .idea/
