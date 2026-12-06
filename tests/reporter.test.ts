@@ -204,6 +204,160 @@ describe('AgenticReporter', () => {
     expect(failedTests).toContain('beta-id');
   });
 
+  // `totalTests` comes from `suite.allTests().length`; the buckets are counted
+  // from `onTestEnd`. Nothing in the type system ties the two together, so a
+  // change to either can silently break the sum — and a script trending
+  // flakiness across runs is exactly the consumer that would notice last.
+  //
+  // Checked against real Playwright runs before being pinned here: with
+  // `retries: 2`, two projects, a `describe.skip` block, a `test.fixme` and a
+  // body-level `test.skip`, the buckets summed to `totalTests` exactly. The
+  // mechanism is that an intermediate failed attempt is suppressed and a
+  // pass-on-retry is reclassified as flaky, so every test lands in exactly one
+  // bucket.
+  describe('manifest count reconciliation', () => {
+    const makeTest = (
+      title: string,
+      opts: { retries?: number; project?: string } = {}
+    ): Record<string, unknown> => ({
+      ...mockTest,
+      id: `test-${title}`,
+      title,
+      titlePath: () => ['tests', 'example.spec.ts', title],
+      retries: opts.retries ?? 0,
+      parent: { project: () => ({ name: opts.project ?? 'chromium' }) },
+      results: [],
+    });
+
+    const attempt = (status: string, retry: number): Record<string, unknown> => ({
+      ...mockResult,
+      status,
+      retry,
+      error: status === 'failed' ? mockResult.error : undefined,
+    });
+
+    const buckets = (manifest: Record<string, unknown> | undefined): number =>
+      (manifest?.passed as number) +
+      (manifest?.failed as number) +
+      (manifest?.flaky as number) +
+      (manifest?.skipped as number);
+
+    it('reconciles the buckets against totalTests on a completed run', async () => {
+      const passes = makeTest('passes');
+      const fails = makeTest('fails', { retries: 2 });
+      const flaky = makeTest('flaky', { retries: 1 });
+      const skipped = makeTest('skipped');
+
+      reporter = new AgenticReporter({ outputStream });
+      reporter.onBegin(createConfig(), createSuite([passes, fails, flaky, skipped]));
+
+      reporter.onTestEnd(passes as any, attempt('passed', 0) as any);
+
+      // Three attempts, one failure counted: the first two are below
+      // `test.retries` and are suppressed.
+      reporter.onTestEnd(fails as any, attempt('failed', 0) as any);
+      reporter.onTestEnd(fails as any, attempt('failed', 1) as any);
+      reporter.onTestEnd(fails as any, attempt('failed', 2) as any);
+
+      // Fails, then passes on the retry — reclassified as flaky, and the
+      // earlier failure is taken back out of `failed`.
+      (flaky as { results: unknown[] }).results = [
+        { ...mockResult, status: 'failed', retry: 0 },
+      ];
+      reporter.onTestEnd(flaky as any, attempt('failed', 0) as any);
+      reporter.onTestEnd(flaky as any, attempt('passed', 1) as any);
+
+      reporter.onTestEnd(skipped as any, attempt('skipped', 0) as any);
+
+      await reporter.onEnd({
+        status: 'failed',
+      } as unknown as Parameters<AgenticReporter['onEnd']>[0]);
+
+      const manifest = lastManifest();
+      expect(manifest).toMatchObject({
+        totalTests: 4,
+        passed: 1,
+        failed: 1,
+        flaky: 1,
+        skipped: 1,
+      });
+      expect(buckets(manifest)).toBe(manifest?.totalTests);
+    });
+
+    it('counts a retried failure once, not once per attempt', async () => {
+      const test = makeTest('flaky', { retries: 1 });
+
+      reporter = new AgenticReporter({ outputStream });
+      reporter.onBegin(createConfig(), createSuite([test]));
+
+      reporter.onTestEnd(test as any, attempt('failed', 0) as any);
+      reporter.onTestEnd(test as any, attempt('passed', 1) as any);
+
+      await reporter.onEnd({
+        status: 'passed',
+      } as unknown as Parameters<AgenticReporter['onEnd']>[0]);
+
+      const manifest = lastManifest();
+      // The failure on attempt 0 must not survive into `failed` alongside the
+      // flaky classification, or the run would report two outcomes for one test.
+      expect(manifest).toMatchObject({ totalTests: 1, passed: 0, failed: 0, flaky: 1 });
+      expect(buckets(manifest)).toBe(manifest?.totalTests);
+    });
+
+    // The reclassification is a safety net: a failure that was already counted
+    // has to come back out of `failed` when the test later passes, or the run
+    // reports two outcomes for one test. Playwright does not normally produce
+    // this — a counted failure has exhausted its retries — so the scenario is
+    // built rather than observed, with `retries: 0` and a pass on retry 1.
+    it('takes a counted failure back out when the test later passes', async () => {
+      const test = makeTest('rescued', { retries: 0 });
+
+      reporter = new AgenticReporter({ outputStream });
+      reporter.onBegin(createConfig(), createSuite([test]));
+
+      reporter.onTestEnd(test as any, attempt('failed', 0) as any);
+      reporter.onTestEnd(test as any, attempt('passed', 1) as any);
+
+      await reporter.onEnd({
+        status: 'passed',
+      } as unknown as Parameters<AgenticReporter['onEnd']>[0]);
+
+      const manifest = lastManifest();
+      expect(manifest).toMatchObject({ totalTests: 1, passed: 0, failed: 0, flaky: 1 });
+      // `failedTests` is kept in sync with `failed`, so it must empty out too.
+      expect(manifest?.failedTests).toEqual([]);
+      expect(buckets(manifest)).toBe(manifest?.totalTests);
+    });
+
+    it('scales both sides together when several projects run', async () => {
+      // `suite.allTests()` yields one TestCase per (test, project) pair, so
+      // `totalTests` grows with the project count. The buckets are counted per
+      // result and have to grow the same way, or the sum drifts by a whole
+      // project's worth.
+      const tests = [
+        makeTest('a', { project: 'alpha' }),
+        makeTest('b', { project: 'alpha' }),
+        makeTest('a', { project: 'beta' }),
+        makeTest('b', { project: 'beta' }),
+      ];
+
+      reporter = new AgenticReporter({ outputStream });
+      reporter.onBegin(createConfig(), createSuite(tests));
+
+      for (const test of tests) {
+        reporter.onTestEnd(test as any, attempt('passed', 0) as any);
+      }
+
+      await reporter.onEnd({
+        status: 'passed',
+      } as unknown as Parameters<AgenticReporter['onEnd']>[0]);
+
+      const manifest = lastManifest();
+      expect(manifest).toMatchObject({ totalTests: 4, passed: 4, failed: 0, flaky: 0, skipped: 0 });
+      expect(buckets(manifest)).toBe(manifest?.totalTests);
+    });
+  });
+
   it('writes the manifest to a custom relative path', () => {
     reporter = new AgenticReporter({
       outputStream,
