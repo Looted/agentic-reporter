@@ -19,6 +19,7 @@
     "build": "tsc",
     "test": "vitest run",
     "coverage": "vitest run --coverage",
+    "mutation": "stryker run",
     "lint": "eslint src/**/*.ts",
     "format": "prettier --write src/**/*.ts",
     "prepublishOnly": "npm run build"
@@ -38,6 +39,8 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.58.1",
+    "@stryker-mutator/core": "^10.1.1",
+    "@stryker-mutator/vitest-runner": "^10.1.1",
     "@types/node": "^22.19.7",
     "@types/yauzl": "^2.10.3",
     "@typescript-eslint/eslint-plugin": "^8.18.0",
