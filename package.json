@@ -15,6 +15,7 @@
   "publishConfig": {
     "access": "public"
   },
+  "packageManager": "pnpm@12.23.0",
   "scripts": {
     "build": "tsc",
     "test": "vitest run",
@@ -22,7 +23,7 @@
     "mutation": "stryker run",
     "lint": "eslint src/**/*.ts",
     "format": "prettier --write src/**/*.ts",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "pnpm run build"
   },
   "keywords": [
     "playwright",
