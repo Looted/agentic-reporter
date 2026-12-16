@@ -64,77 +64,111 @@ export function sanitizeId(str: string): string {
 }
 
 /**
+ * Matches ANSI escape sequences (SGR colours plus the other CSI forms).
+ * Playwright colours assertion messages, call logs and code frames even when
+ * output is piped, and every escape is pure token cost for an agent.
+ */
+// eslint-disable-next-line no-control-regex
+const ANSI_REGEX = /\u001b\[[0-9;?]*[A-Za-z]/g;
+
+/**
+ * Remove ANSI escape sequences from a string.
+ */
+export function stripAnsi(str: string): string {
+  if (!str || !str.includes('\u001b')) return str ?? '';
+  return str.replace(ANSI_REGEX, '');
+}
+
+/** A V8 stack frame line: `    at fn (file:1:2)` or `    at file:1:2`. */
+const FRAME_REGEX = /^\s*at\s/;
+
+/**
+ * Frames that are never the test's own code. `node:internal` and a bare
+ * `internal/` frame are Node; matching `internal/` anywhere would also hide user
+ * code that lives under a folder of that name.
+ */
+function isNoiseFrame(line: string): boolean {
+  return (
+    line.includes('node_modules') ||
+    line.includes('playwright/lib') ||
+    line.includes('node:internal') ||
+    /(?:\(|at\s)internal\//.test(line)
+  );
+}
+
+/**
  * Clean and truncate a stack trace.
+ *
+ * A V8 stack starts with the full error message, which the failure block already
+ * carries; a Playwright message with a call log can be longer than the frame
+ * budget, leaving no frames at all. When the stack has frames, everything
+ * before the first one is dropped. A stack with no V8 frames is kept as-is,
+ * since then there is no telling message from frame.
  */
 export function cleanStack(stack: string, maxFrames: number): string {
   if (!stack) return '';
 
+  const all = stripAnsi(stack).split('\n');
+  const firstFrame = all.findIndex((line) => FRAME_REGEX.test(line));
+  const candidates = firstFrame === -1 ? all : all.slice(firstFrame);
+
   const lines: string[] = [];
-  let startIndex = 0;
-
-  while (lines.length < maxFrames && startIndex < stack.length) {
-    let endIndex = stack.indexOf('\n', startIndex);
-    if (endIndex === -1) {
-      endIndex = stack.length;
-    }
-
-    const line = stack.slice(startIndex, endIndex);
-    startIndex = endIndex + 1;
-
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    // Remove internal Playwright/Node frames
-    if (trimmed.includes('node_modules')) continue;
-    if (trimmed.includes('playwright/lib')) continue;
-    if (trimmed.includes('internal/')) continue;
-
+  for (const raw of candidates) {
+    if (lines.length >= maxFrames) break;
+    const line = raw.replace(/\r$/, '');
+    if (!line.trim()) continue;
+    if (isNoiseFrame(line)) continue;
     lines.push(line);
   }
 
   return lines.join('\n');
 }
 
+/** Fenced code block, or nothing when the body is empty. */
+function fenced(label: string, lang: string, body: string | undefined): string[] {
+  if (!body) return [];
+  return [label, '```' + lang, body, '```', ''];
+}
+
 /**
  * Build markdown content for the CDATA block.
+ *
+ * Only what the `<failure>` attributes do not already say: project, test id,
+ * file, duration and failure source live in the attributes, so repeating them
+ * here would only cost tokens.
  */
 export function buildMarkdownContext(context: FailureContext, options: ResolvedOptions): string {
   const lines: string[] = [];
-  const projectName = context.projectName ?? 'unknown';
-  const testId = context.testId ?? context.failureId;
   const fullTitlePath = context.fullTitlePath ?? context.title;
-  const failureSource = context.failureSource ?? {
-    phase: 'unknown' as const,
-    summary: 'unknown failure source',
-  };
+  const location = context.errorLocation ?? `${context.fileName}:${context.lineNumber}`;
 
-  lines.push(`**Test:** ${context.title}`);
-  lines.push(`**File:** \`${context.fileName}:${context.lineNumber}\``);
-  lines.push(`**Duration:** ${context.duration}ms`);
-  lines.push(`**Project:** ${projectName}`);
-  lines.push(`**Test ID:** ${testId}`);
-  lines.push(`**Title Path:** ${fullTitlePath}`);
-  lines.push(`**Failure Source:** ${failureSource.summary}`);
+  lines.push(`**Test:** ${fullTitlePath}`);
+  lines.push(`**Location:** \`${location}\``);
   lines.push('');
 
-  if (context.stack) {
-    lines.push('**Error Stack:**');
-    lines.push('```text');
-    lines.push(context.stack);
-    lines.push('```');
+  lines.push(...fenced('**Code:**', 'text', context.snippet));
+  lines.push(...fenced('**Stack:**', 'text', context.stack));
+  lines.push(...fenced('**Caused by:**', 'text', context.cause));
+
+  if (context.additionalErrors && context.additionalErrors.length > 0) {
+    lines.push(`**Further errors (${context.additionalErrors.length}):**`);
+    for (const extra of context.additionalErrors) {
+      lines.push('```text', extra, '```');
+    }
     lines.push('');
   }
 
-  if (context.logs) {
-    lines.push(
+  lines.push(
+    ...fenced(
       options.maxLogLines === Infinity
         ? '**Console Logs:**'
-        : `**Console Logs (last ${options.maxLogLines}):**`
-    );
-    lines.push('```text');
-    lines.push(context.logs);
-    lines.push('```');
-    lines.push('');
-  }
+        : `**Console Logs (last ${options.maxLogLines}):**`,
+      'text',
+      context.logs
+    )
+  );
+
+  lines.push(...fenced('**Page Snapshot (ARIA):**', 'yaml', context.pageSnapshot));
 
   if (context.attachments) {
     lines.push('**Attachments:**');
@@ -144,52 +178,90 @@ export function buildMarkdownContext(context: FailureContext, options: ResolvedO
 
   lines.push(`**Hint:** ${context.hint}`);
 
-  if (context.snapshotPath) {
-    lines.push('');
-    lines.push(`**Page Snapshot:** \`${context.snapshotPath}\``);
-  }
-
-  if (context.detailsPath) {
-    lines.push('');
-    lines.push(`**Full Details:** \`${context.detailsPath}\``);
-  }
-
   return lines.join('\n');
 }
 
-/**
- * Format a failure as an XML block with CDATA-wrapped markdown.
- */
-export function formatFailure(context: FailureContext, options: ResolvedOptions): string {
-  const markdown = buildMarkdownContext(context, options);
-  const projectName = context.projectName ?? 'unknown';
-  const testId = context.testId ?? context.failureId;
-  const fullTitlePath = context.fullTitlePath ?? context.title;
+/** Attributes shared by `<failure>` and `<flaky_test>`. */
+function failureAttributes(context: FailureContext): string {
   const failureSource = context.failureSource ?? {
     phase: 'unknown' as const,
     summary: 'unknown failure source',
   };
+  const testId = context.testId ?? context.failureId;
+  const project = context.projectName ? ` project="${escapeXml(context.projectName)}"` : '';
+  const tags =
+    context.tags && context.tags.length > 0 ? ` tags="${escapeXml(context.tags.join(' '))}"` : '';
+
+  return `id="${context.failureId}" type="${context.errorType}" source="${failureSource.phase}"${project} test_id="${escapeXml(testId)}" file="${escapeXml(context.fileName)}" line="${context.lineNumber}" duration="${context.duration}ms" retry="${context.retry}"${tags}`;
+}
+
+/**
+ * Format a failure as an XML block with CDATA-wrapped markdown.
+ *
+ * A flaky test (one that recovered on a retry) gets a compact `<flaky_test>`
+ * block instead: it needs no fix right now, and a full `<failure>` block reads
+ * to an agent exactly like one that does.
+ */
+export function formatFailure(context: FailureContext, options: ResolvedOptions): string {
+  const failureSource = context.failureSource ?? {
+    phase: 'unknown' as const,
+    summary: 'unknown failure source',
+  };
+  const stepTag = context.failedStep
+    ? `\n    <failed_step>${escapeXml(context.failedStep)}</failed_step>`
+    : '';
   const detailsTag = context.detailsPath
     ? `\n    <details_file>${escapeXml(context.detailsPath)}</details_file>`
     : '';
-  const snapshotTag = context.snapshotPath
-    ? `\n    <snapshot_file>${escapeXml(context.snapshotPath)}</snapshot_file>`
-    : '';
-  const serverTag = context.workingServerUrl
-    ? `\n    <working_server>${escapeXml(context.workingServerUrl)}</working_server>`
-    : '';
+  const summary = `<error_summary>${escapeXml(context.errorMessage)}</error_summary>`;
+  const sourceTag = `<failure_source phase="${failureSource.phase}">${escapeXml(failureSource.summary)}</failure_source>`;
+  const reproduceTag = `<reproduce_command>${escapeXml(context.reproduceCommand)}</reproduce_command>`;
 
-  return `  <failure id="${context.failureId}" type="${context.errorType}" source="${failureSource.phase}" project="${escapeXml(projectName)}" test_id="${escapeXml(testId)}" file="${escapeXml(context.fileName)}" line="${context.lineNumber}" duration="${context.duration}ms" retry="${context.retry}">
-    <error_summary>${escapeXml(context.errorMessage)}</error_summary>
-    <project>${escapeXml(projectName)}</project>
-    <test_id>${escapeXml(testId)}</test_id>
-    <full_title_path>${escapeXml(fullTitlePath)}</full_title_path>
-    <failure_source phase="${failureSource.phase}">${escapeXml(failureSource.summary)}</failure_source>
+  if (context.outcome === 'flaky') {
+    return `  <flaky_test ${failureAttributes(context)}>
+    ${summary}
+    ${sourceTag}${stepTag}
+    ${reproduceTag}${detailsTag}
+  </flaky_test>`;
+  }
+
+  const markdown = buildMarkdownContext(context, options);
+
+  return `  <failure ${failureAttributes(context)}>
+    ${summary}
+    ${sourceTag}${stepTag}
     <context_markdown><![CDATA[
 ${escapeCdata(markdown)}
     ]]></context_markdown>
-    <reproduce_command>${escapeXml(context.reproduceCommand)}</reproduce_command>${serverTag}${snapshotTag}${detailsTag}
+    ${reproduceTag}${detailsTag}
   </failure>`;
+}
+
+/**
+ * Format an error raised outside any test: a test file that fails to load, a
+ * failing `globalSetup`, a worker that crashed between tests.
+ */
+export function formatGlobalError(error: {
+  message: string;
+  location?: string;
+  snippet?: string;
+  stack?: string;
+}): string {
+  const lines: string[] = [];
+  if (error.location) lines.push(`**Location:** \`${error.location}\``, '');
+  lines.push(...fenced('**Code:**', 'text', error.snippet));
+  lines.push(...fenced('**Stack:**', 'text', error.stack));
+  lines.push(
+    '**Hint:** No test could report this error. Fix it first: until it is fixed, the tests it affects do not run at all.'
+  );
+
+  const locationAttr = error.location ? ` location="${escapeXml(error.location)}"` : '';
+  return `  <global_error${locationAttr}>
+    <error_summary>${escapeXml(error.message)}</error_summary>
+    <context_markdown><![CDATA[
+${escapeCdata(lines.join('\n'))}
+    ]]></context_markdown>
+  </global_error>`;
 }
 
 /**
@@ -209,9 +281,16 @@ export function formatProgress(
 /**
  * Format the test run header.
  */
-export function formatHeader(totalTests: number, workers: number, project: string): string {
+export function formatHeader(
+  totalTests: number,
+  workers: number,
+  project: string,
+  server?: string
+): string {
+  const projectAttr = project ? ` project="${escapeXml(project)}"` : '';
+  const serverAttr = server ? ` server="${escapeXml(server)}"` : '';
   return `<test_run>
-  <suite_info total="${totalTests}" workers="${workers}" project="${escapeXml(project)}" />`;
+  <suite_info total="${totalTests}" workers="${workers}"${projectAttr}${serverAttr} />`;
 }
 
 /**
@@ -239,8 +318,10 @@ export function formatSummary(
   failed: number,
   skipped: number,
   flaky: number,
-  duration: number
+  duration: number,
+  globalErrors = 0
 ): string {
-  return `  <result_summary status="${status}" passed="${passed}" failed="${failed}" skipped="${skipped}" flaky="${flaky}" duration="${duration}ms" />
+  const errorsAttr = globalErrors > 0 ? ` global_errors="${globalErrors}"` : '';
+  return `  <result_summary status="${status}" passed="${passed}" failed="${failed}" skipped="${skipped}" flaky="${flaky}"${errorsAttr} duration="${duration}ms" />
 </test_run>`;
 }

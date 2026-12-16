@@ -50,7 +50,8 @@ describe('public utility exports', () => {
     ['formatSummary', 'function'],
     ['getConsoleLogs', 'function'],
     ['truncateLogs', 'function'],
-    ['extractHtmlSnapshot', 'function'],
+    ['formatGlobalError', 'function'],
+    ['stripAnsi', 'function'],
     ['AgenticReporter', 'function'],
   ] as const)('exports %s as a %s', (name, kind) => {
     expect(typeof (pkg as Record<string, unknown>)[name]).toBe(kind);

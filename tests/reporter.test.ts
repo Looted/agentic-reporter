@@ -85,7 +85,10 @@ describe('AgenticReporter', () => {
     const expectedPath = path.join('test-results-mock', expectedFileName);
 
     expect(fs.promises.mkdir).toHaveBeenCalledWith('test-results-mock', { recursive: true });
-    expect(fs.promises.writeFile).toHaveBeenCalledWith(expectedPath, expect.stringContaining('<failure'));
+    expect(fs.promises.writeFile).toHaveBeenCalledWith(
+      expectedPath,
+      expect.stringContaining('<failure')
+    );
 
     // Verify file content has full logs
     const callArgs = vi.mocked(fs.promises.writeFile).mock.calls[0];
@@ -151,7 +154,9 @@ describe('AgenticReporter', () => {
     };
     reporter.onTestEnd(flakyTest as any, { status: 'passed', retry: 1 } as any);
 
-    await reporter.onEnd({ status: 'failed' } as unknown as Parameters<AgenticReporter['onEnd']>[0]);
+    await reporter.onEnd({ status: 'failed' } as unknown as Parameters<
+      AgenticReporter['onEnd']
+    >[0]);
 
     const manifest = lastManifest();
     expect(manifest).toMatchObject({
@@ -166,7 +171,11 @@ describe('AgenticReporter', () => {
   });
 
   it('records the identity of a suppressed failure so the manifest still reconciles', () => {
-    reporter = new AgenticReporter({ outputStream, maxFailures: 1 });
+    reporter = new AgenticReporter({
+      outputStream,
+      maxFailures: 1,
+      exitOnExceedingMaxFailures: true,
+    });
     reporter.onBegin(createConfig(), createSuite([]));
 
     // The overflow guard finalizes the manifest and then exits. `process.exit`
@@ -261,9 +270,7 @@ describe('AgenticReporter', () => {
 
       // Fails, then passes on the retry — reclassified as flaky, and the
       // earlier failure is taken back out of `failed`.
-      (flaky as { results: unknown[] }).results = [
-        { ...mockResult, status: 'failed', retry: 0 },
-      ];
+      (flaky as { results: unknown[] }).results = [{ ...mockResult, status: 'failed', retry: 0 }];
       reporter.onTestEnd(flaky as any, attempt('failed', 0) as any);
       reporter.onTestEnd(flaky as any, attempt('passed', 1) as any);
 
@@ -440,6 +447,7 @@ describe('AgenticReporter', () => {
       outputStream,
       enableDetailedReport: true,
       maxFailures: 1,
+      exitOnExceedingMaxFailures: true,
     });
 
     const otherTest = {
@@ -492,10 +500,7 @@ describe('AgenticReporter', () => {
       reporter = new AgenticReporter({ outputStream });
       reporter.onBegin(
         createConfig(),
-        createProjectSuite(
-          [inProject('alpha', 'a'), inProject('beta', 'b')],
-          ['alpha', 'beta']
-        )
+        createProjectSuite([inProject('alpha', 'a'), inProject('beta', 'b')], ['alpha', 'beta'])
       );
 
       const manifest = lastManifest();
@@ -587,7 +592,7 @@ describe('AgenticReporter', () => {
       expect(lastManifest()).toMatchObject({ project: 'firefox', projects: ['firefox'] });
     });
 
-    it('falls back to chromium when no project name is available', () => {
+    it('falls back to an empty project name when none is available', () => {
       // Degenerate, but the reporter is built from user config and the fallback
       // exists precisely for a missing name. An undefined project would silently
       // drop out of the manifest — and throw on `{project}` substitution in
@@ -601,7 +606,9 @@ describe('AgenticReporter', () => {
           createSuite([])
         );
 
-        expect(lastManifest()).toMatchObject({ project: 'chromium', projects: ['chromium'] });
+        // An unnamed project is not called "chromium"; naming one that does
+        // not exist would make `--project=chromium` in a reproduce command fail.
+        expect(lastManifest()).toMatchObject({ project: '', projects: [''] });
       }
     });
 
@@ -616,7 +623,11 @@ describe('AgenticReporter', () => {
       const overflow = { ...mockTest, id: 'o', titlePath: () => ['a.spec.ts', 'o'] };
       const unreached = { ...mockTest, id: 'u', titlePath: () => ['a.spec.ts', 'u'] };
 
-      reporter = new AgenticReporter({ outputStream, maxFailures: 1 });
+      reporter = new AgenticReporter({
+        outputStream,
+        maxFailures: 1,
+        exitOnExceedingMaxFailures: true,
+      });
       reporter.onBegin(createConfig(), createSuite([passed, failed, overflow, unreached]));
 
       // Captured at the exit rather than afterwards, so the assertion is about
@@ -668,7 +679,10 @@ describe('AgenticReporter', () => {
         maxFailures: 1,
         exitOnExceedingMaxFailures: false,
       });
-      reporter.onBegin(createConfig(), createSuite([passed, failed, overflow1, overflow2, unreached]));
+      reporter.onBegin(
+        createConfig(),
+        createSuite([passed, failed, overflow1, overflow2, unreached])
+      );
 
       // The `onBegin` snapshot: everything zero, status still running.
       expect(lastManifest()).toMatchObject({ status: 'running', passed: 0, failed: 0 });
@@ -743,12 +757,14 @@ describe('AgenticReporter', () => {
     reporter.onBegin(config, { allTests: () => [mockTest] } as any);
     reporter.onTestEnd(mockTest as any, mockResult as any);
 
-    await new Promise(resolve => setTimeout(resolve, 0)); const output = await streamToString(outputStream);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const output = await streamToString(outputStream);
     const expectedFileName = `${sanitizeId(mockTest.titlePath().join('_'))}-details.xml`;
     const expectedPath = path.join('test-results-mock', expectedFileName);
 
     expect(output).toContain(`<details_file>${expectedPath}</details_file>`);
-    expect(output).toContain(`**Full Details:** \`${expectedPath}\``);
+    // Named once, in the tag; the markdown no longer repeats it.
+    expect(output).not.toContain('**Full Details:**');
   });
 
   it('does not write file if enableDetailedReport is false', async () => {
@@ -766,10 +782,11 @@ describe('AgenticReporter', () => {
     expect(fs.promises.writeFile).not.toHaveBeenCalled();
   });
 
-  it('exits immediately when max failures exceeded (default behavior)', () => {
+  it('exits when max failures exceeded and exitOnExceedingMaxFailures is true', () => {
     reporter = new AgenticReporter({
       outputStream,
       maxFailures: 1,
+      exitOnExceedingMaxFailures: true,
     });
     const config = { workers: 1, projects: [] } as any;
 
@@ -795,7 +812,7 @@ describe('AgenticReporter', () => {
 
     // 10 failures
     for (let i = 0; i < 10; i++) {
-        reporter.onTestEnd(mockTest as any, mockResult as any);
+      reporter.onTestEnd(mockTest as any, mockResult as any);
     }
 
     expect(mockExit).not.toHaveBeenCalled();
@@ -812,7 +829,7 @@ describe('AgenticReporter', () => {
 
     // 10 failures
     for (let i = 0; i < 10; i++) {
-        reporter.onTestEnd(mockTest as any, mockResult as any);
+      reporter.onTestEnd(mockTest as any, mockResult as any);
     }
 
     expect(mockExit).not.toHaveBeenCalled();
@@ -843,8 +860,9 @@ describe('AgenticReporter', () => {
 
     const output = await streamToString(outputStream);
 
-    // Announced once rather than once per suppressed failure.
-    expect(output.match(/Max failures \(1\) exceeded/g)).toHaveLength(1);
+    // Announced once, in the footer, rather than once per suppressed failure.
+    expect(output.match(/Max failure limit \(1\) exceeded/g)).toHaveLength(1);
+    expect(output).not.toContain('[AgenticReporter] Max failures');
     // Both past-limit failures are still accounted for.
     expect(output).toContain('<overflow_warning suppressed="2">');
     // The run was not aborted, so the warning must not claim it was.
@@ -868,7 +886,7 @@ describe('AgenticReporter', () => {
     expect(output).toContain('Custom hint for this suite.');
   });
 
-  it('deletes existing failure report and snapshot when test passes', async () => {
+  it('deletes an existing failure report when the test passes', async () => {
     reporter = new AgenticReporter({ outputStream, enableDetailedReport: true });
     const config = {
       workers: 1,
@@ -878,12 +896,10 @@ describe('AgenticReporter', () => {
 
     const expectedFileName = `${sanitizeId(mockTest.titlePath().join('_'))}-details.xml`;
     const expectedPath = path.join('test-results-mock', expectedFileName);
-    const expectedSnapshotName = `${sanitizeId(mockTest.titlePath().join('_'))}-snapshot.html`;
-    const expectedSnapshotPath = path.join('test-results-mock', expectedSnapshotName);
 
     // scanExistingReports reads the directory synchronously during onBegin.
     vi.mocked(fs.existsSync).mockReturnValue(true);
-    vi.mocked(fs.readdirSync).mockReturnValue([expectedFileName, expectedSnapshotName] as any);
+    vi.mocked(fs.readdirSync).mockReturnValue([expectedFileName] as any);
 
     await reporter.onBegin(config, { allTests: () => [] } as any);
 
@@ -894,7 +910,7 @@ describe('AgenticReporter', () => {
     await reporter.onEnd({ status: 'passed' } as any);
 
     expect(fs.promises.unlink).toHaveBeenCalledWith(expectedPath);
-    expect(fs.promises.unlink).toHaveBeenCalledWith(expectedSnapshotPath);
+    expect(fs.promises.unlink).toHaveBeenCalledTimes(1);
   });
 
   it('does not queue deletions for tests that never failed', async () => {
@@ -909,12 +925,14 @@ describe('AgenticReporter', () => {
       { ...mockResult, status: 'passed' } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
     );
 
-    await reporter.onEnd({ status: 'passed' } as unknown as Parameters<AgenticReporter['onEnd']>[0]);
+    await reporter.onEnd({ status: 'passed' } as unknown as Parameters<
+      AgenticReporter['onEnd']
+    >[0]);
 
     expect(fs.promises.unlink).not.toHaveBeenCalled();
   });
 
-  it('reports flaky tests as failures and emits details', async () => {
+  it('reports flaky tests in a compact flaky_test block, with details on disk', async () => {
     reporter = new AgenticReporter({ outputStream, enableDetailedReport: true });
     const config = {
       workers: 1,
@@ -928,18 +946,37 @@ describe('AgenticReporter', () => {
       ...mockTest,
       retries: 1,
       results: [
-        { status: 'failed', error: { message: 'Failed on first try' }, attachments: [], stdout: [], stderr: [], duration: 100, retry: 0 },
-        { status: 'passed', attachments: [], stdout: [], stderr: [], duration: 100, retry: 1 }
-      ]
+        {
+          status: 'failed',
+          error: { message: 'Failed on first try' },
+          attachments: [],
+          stdout: [],
+          stderr: [],
+          duration: 100,
+          retry: 0,
+        },
+        { status: 'passed', attachments: [], stdout: [], stderr: [], duration: 100, retry: 1 },
+      ],
     };
 
     const passedResult = { status: 'passed', retry: 1 };
     reporter.onTestEnd(flakyTest as any, passedResult as any);
 
-    await new Promise(resolve => setTimeout(resolve, 0)); const output = await streamToString(outputStream);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const output = await streamToString(outputStream);
 
     expect(output).toContain('<error_summary>Failed on first try</error_summary>');
-    expect(output).toContain('failure id=');
+    // Distinct from a real failure, and without the markdown context: a flaky
+    // test needs no fix now, and a full block reads exactly like one that does.
+    expect(output).toContain('<flaky_test id=');
+    expect(output).not.toContain('<failure id=');
+    expect(output).not.toContain('context_markdown');
+    expect(output).toContain('<details_file>');
+    // The details file keeps the full block.
+    await reporter.onEnd({ status: 'passed' } as any);
+    const written = vi.mocked(fs.promises.writeFile).mock.calls[0][1] as string;
+    expect(written).toContain('<failure id=');
+    expect(written).toContain('context_markdown');
   });
 
   it('warns about previous reports but continues', async () => {
@@ -964,7 +1001,6 @@ describe('AgenticReporter', () => {
     expect(output).toContain('<agentic-prompt type="warning">');
     expect(output).toContain('test-details.xml');
 
-
     // Should NOT exit and NOT ask for input
     expect(mockExit).not.toHaveBeenCalled();
     expect(fs.readSync).not.toHaveBeenCalled();
@@ -984,9 +1020,12 @@ describe('AgenticReporter', () => {
     reporter.onBegin(config, { allTests: () => [mockTest] } as any);
     reporter.onTestEnd(mockTest as any, mockResult as any);
 
-    await new Promise(resolve => setTimeout(resolve, 0)); const output = await streamToString(outputStream);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const output = await streamToString(outputStream);
 
-    expect(output).toContain('<reproduce_command>custom run tests/example.spec.ts:10 --p=chromium</reproduce_command>');
+    expect(output).toContain(
+      '<reproduce_command>custom run tests/example.spec.ts:10 --p=chromium</reproduce_command>'
+    );
   });
 
   it('correctly resolves project name from test parent', async () => {
@@ -1007,7 +1046,8 @@ describe('AgenticReporter', () => {
     reporter.onBegin(config, { allTests: () => [firefoxTest] } as any);
     reporter.onTestEnd(firefoxTest as any, mockResult as any);
 
-    await new Promise(resolve => setTimeout(resolve, 0)); const output = await streamToString(outputStream);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const output = await streamToString(outputStream);
 
     expect(output).toContain('--project=firefox');
   });
@@ -1039,7 +1079,9 @@ describe('AgenticReporter', () => {
       await reporter.onEnd({ status: 'passed' } as any);
 
       const output = await streamToString(outputStream);
-      expect(output).toContain('<agentic_progress passed="0" failed="0" skipped="0" flaky="0" total="3" elapsed="5000ms" />');
+      expect(output).toContain(
+        '<agentic_progress passed="0" failed="0" skipped="0" flaky="0" total="3" elapsed="5000ms" />'
+      );
     });
 
     it('does not emit progress if interval is disabled', async () => {
@@ -1098,7 +1140,9 @@ describe('AgenticReporter', () => {
       mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
       mockResult as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
     );
-    await reporter.onEnd({ status: 'failed' } as unknown as Parameters<AgenticReporter['onEnd']>[0]);
+    await reporter.onEnd({ status: 'failed' } as unknown as Parameters<
+      AgenticReporter['onEnd']
+    >[0]);
 
     const output = await streamToString(outputStream);
 
@@ -1120,7 +1164,9 @@ describe('AgenticReporter', () => {
       mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
       { ...mockResult, status: 'skipped' } as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
     );
-    await reporter.onEnd({ status: 'passed' } as unknown as Parameters<AgenticReporter['onEnd']>[0]);
+    await reporter.onEnd({ status: 'passed' } as unknown as Parameters<
+      AgenticReporter['onEnd']
+    >[0]);
 
     const output = await streamToString(outputStream);
 
@@ -1139,7 +1185,9 @@ describe('AgenticReporter', () => {
       mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
       mockResult as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
     );
-    await reporter.onEnd({ status: 'failed' } as unknown as Parameters<AgenticReporter['onEnd']>[0]);
+    await reporter.onEnd({ status: 'failed' } as unknown as Parameters<
+      AgenticReporter['onEnd']
+    >[0]);
 
     const output = await streamToString(outputStream);
 
@@ -1181,9 +1229,10 @@ describe('AgenticReporter', () => {
 
     const output = await streamToString(outputStream);
 
-    expect(output).toContain('- trace (trace, exists): `trace.zip`');
+    // The type is only spelled out when it differs from the name.
+    expect(output).toContain('- trace (exists): `trace.zip`');
     expect(output).toContain('- attachment (screenshot, missing): `screenshot.png`');
-    expect(output).toContain('- error-context (error-context, missing): `error-context.md`');
+    expect(output).toContain('- error-context (missing): `error-context.md`');
     expect(output).not.toContain('body-only');
   });
 
@@ -1205,7 +1254,7 @@ describe('AgenticReporter', () => {
 
     const output = await streamToString(outputStream);
 
-    expect(output).toContain('- video (video, exists): `video.webm`');
+    expect(output).toContain('- video (exists): `video.webm`');
     expect(output).toContain('- snapshot (snapshot-html, exists): `snapshot.html`');
     expect(output).toContain('- console (console-log, exists): `failure.console.log`');
     expect(output).toContain('- custom (attachment, exists): `artifact.dat`');
@@ -1238,9 +1287,13 @@ describe('AgenticReporter', () => {
 
     const output = await streamToString(outputStream);
 
-    expect(output).toContain('<project>chromium</project>');
-    expect(output).toContain('<test_id>project-file-test-id</test_id>');
-    expect(output).toContain('<full_title_path>root › suite › should fail</full_title_path>');
+    // Project and test id live in the attributes only; the title path is
+    // printed once, in the markdown.
+    expect(output).toContain('project="chromium"');
+    expect(output).toContain('test_id="project-file-test-id"');
+    expect(output).not.toContain('<project>');
+    expect(output).not.toContain('<test_id>');
+    expect(output).toContain('**Test:** root › suite › should fail');
     expect(output).toContain('<failure_source phase="setup">beforeEach hook</failure_source>');
   });
 
@@ -1261,10 +1314,7 @@ describe('AgenticReporter', () => {
       steps: children,
     });
 
-    const phaseOf = async (
-      steps: unknown[],
-      error: Record<string, string>
-    ): Promise<string> => {
+    const phaseOf = async (steps: unknown[], error: Record<string, string>): Promise<string> => {
       const stream = new PassThrough();
       const isolated = new AgenticReporter({ outputStream: stream, enableDetailedReport: false });
 
@@ -1299,14 +1349,11 @@ describe('AgenticReporter', () => {
       // two that would otherwise return a function instead of `undefined`.
       ['constructor', 'Whatever', 'runtime', 'test runtime'],
       ['toString', 'Whatever', 'runtime', 'test runtime'],
-    ])(
-      'maps a %s step titled %j to %s',
-      async (category, title, phase, summary) => {
-        const message = 'Error: boom';
-        const result = await phaseOf([step(category, title, { message })], { message });
-        expect(result).toBe(`${phase}|${summary}`);
-      }
-    );
+    ])('maps a %s step titled %j to %s', async (category, title, phase, summary) => {
+      const message = 'Error: boom';
+      const result = await phaseOf([step(category, title, { message })], { message });
+      expect(result).toBe(`${phase}|${summary}`);
+    });
 
     // A setup step's title is the useful part, so it is trimmed rather than
     // passed through raw. A blank title says nothing and falls back to the
@@ -1422,9 +1469,7 @@ describe('AgenticReporter', () => {
     });
 
     it('reports unknown when no step was recorded at all', async () => {
-      expect(await phaseOf([], { message: 'Error: boom' })).toBe(
-        'unknown|unknown failure source'
-      );
+      expect(await phaseOf([], { message: 'Error: boom' })).toBe('unknown|unknown failure source');
     });
 
     // `value` is what Playwright records when anything other than an Error was
@@ -1502,7 +1547,9 @@ describe('AgenticReporter', () => {
         projects: [{ name: 'chromium', use: { baseURL: 'http://localhost:4000' } }],
       });
 
-      expect(output).toContain('<working_server>http://localhost:3000</working_server>');
+      // Per run, not per failure: it lives in the header.
+      expect(output).toContain('server="http://localhost:3000"');
+      expect(output).not.toContain('<working_server>');
     });
 
     it('falls back to the first project baseURL', async () => {
@@ -1511,7 +1558,7 @@ describe('AgenticReporter', () => {
         projects: [{ name: 'chromium', use: { baseURL: 'http://localhost:4000' } }],
       });
 
-      expect(output).toContain('<working_server>http://localhost:4000</working_server>');
+      expect(output).toContain('server="http://localhost:4000"');
     });
 
     it('omits the tag when no server is configured', async () => {
@@ -1727,7 +1774,9 @@ describe('AgenticReporter', () => {
       mockTest as unknown as Parameters<AgenticReporter['onTestEnd']>[0],
       mockResult as unknown as Parameters<AgenticReporter['onTestEnd']>[1]
     );
-    await reporter.onEnd({ status: 'failed' } as unknown as Parameters<AgenticReporter['onEnd']>[0]);
+    await reporter.onEnd({ status: 'failed' } as unknown as Parameters<
+      AgenticReporter['onEnd']
+    >[0]);
 
     const output = await streamToString(outputStream);
 
@@ -1822,7 +1871,9 @@ describe('AgenticReporter', () => {
     vi.mocked(fs.readdirSync).mockReturnValue(['old-details.xml'] as never);
 
     reporter.onBegin(createConfig(), createSuite([mockTest]));
-    await reporter.onEnd({ status: 'passed' } as unknown as Parameters<AgenticReporter['onEnd']>[0]);
+    await reporter.onEnd({ status: 'passed' } as unknown as Parameters<
+      AgenticReporter['onEnd']
+    >[0]);
 
     const output = await streamToString(outputStream);
 
@@ -1934,7 +1985,7 @@ describe('AgenticReporter', () => {
 
     const output = await streamToString(outputStream);
 
-    expect(output).toContain('<project>firefox</project>');
+    expect(output).toContain('project="firefox"');
     expect(output).toContain('--project=firefox');
   });
 

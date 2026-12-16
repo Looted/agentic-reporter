@@ -1,4 +1,5 @@
 import type { TestResult } from '@playwright/test/reporter';
+import { stripAnsi } from './formatter';
 
 /**
  * Extract console logs from test result in a memory-efficient way.
@@ -16,7 +17,7 @@ export function getConsoleLogs(result: TestResult, maxLines: number, maxChars: n
   if (isInfinite) {
     const buffer: string[] = [];
     const processChunk = (chunk: string | Buffer) => {
-      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8');
+      const text = stripAnsi(typeof chunk === 'string' ? chunk : chunk.toString('utf-8'));
       const lines = text.split('\n');
       for (const line of lines) {
         if (line.trim() !== '') {
@@ -41,7 +42,7 @@ export function getConsoleLogs(result: TestResult, maxLines: number, maxChars: n
   let writeIndex = 0;
 
   const processChunk = (chunk: string | Buffer) => {
-    const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8');
+    const text = stripAnsi(typeof chunk === 'string' ? chunk : chunk.toString('utf-8'));
     const lines = text.split('\n');
 
     for (const line of lines) {

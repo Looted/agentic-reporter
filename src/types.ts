@@ -21,7 +21,13 @@ export interface AgenticReporterOptions {
   checkPreviousReports?: boolean;
   /** Behavior when previous failure reports exist (default: prompt) */
   previousReportsPolicy?: PreviousReportsPolicy;
-  /** Immediately terminate execution when max failures is reached (default: true) */
+  /**
+   * Call `process.exit(1)` as soon as `maxFailures` is exceeded (default: false).
+   *
+   * Exiting from a reporter skips `globalTeardown` and web server shutdown, so
+   * the default keeps the run going and only suppresses further failure detail.
+   * To stop the run itself, use Playwright's own `maxFailures` config or `-x`.
+   */
   exitOnExceedingMaxFailures?: boolean;
   /** Interval in milliseconds to emit an XML progress update, or false to disable (default: 60000) */
   progressInterval?: number | false;
@@ -41,6 +47,12 @@ export interface AgenticReporterOptions {
    * Default: `agentic-run-manifest.json` inside the output directory.
    */
   manifestPath?: string;
+  /**
+   * Maximum characters of the page's ARIA snapshot (taken from Playwright's
+   * `error-context` attachment) to inline in each failure on stdout. The details
+   * file always carries the whole snapshot. Set to 0 to omit it (default: 1500).
+   */
+  maxSnapshotChars?: number;
   /**
    * Error classification patterns checked before the built-in ones. The first
    * match wins, so these take precedence over `DEFAULT_HINT_PATTERNS`.
@@ -66,6 +78,7 @@ export type ResolvedOptions = Required<
     | 'getReproduceCommand'
     | 'manifestPath'
     | 'hintPatterns'
+    | 'maxSnapshotChars'
   >
 > & {
   maxFailures: number;
@@ -74,6 +87,7 @@ export type ResolvedOptions = Required<
   getReproduceCommand?: (data: ReproduceCommandData) => string;
   manifestPath?: string;
   hintPatterns?: HintPattern[];
+  maxSnapshotChars: number;
 };
 
 /** Non-interactive behavior for previous failure reports */
@@ -117,7 +131,12 @@ export interface FailureContext {
   failureId: string;
   /** Error type classification */
   errorType: ErrorType;
-  /** Playwright project name */
+  /**
+   * `flaky` when the test recovered on a retry. Flaky tests are printed as a
+   * compact `<flaky_test>` block instead of a full `<failure>` (default: failed).
+   */
+  outcome?: 'failed' | 'flaky';
+  /** Playwright project name. Omitted from output when empty. */
   projectName?: string;
   /** Playwright test id when available */
   testId?: string;
@@ -125,7 +144,7 @@ export interface FailureContext {
   fullTitlePath?: string;
   /** High-level source of the failure */
   failureSource?: FailureSource;
-  /** Base filename */
+  /** Test file, relative to the config's rootDir when it lies inside it */
   fileName: string;
   /** Line number of test */
   lineNumber: number;
@@ -135,10 +154,24 @@ export interface FailureContext {
   retry: number;
   /** Error message */
   errorMessage: string;
-  /** Cleaned stack trace */
+  /** Location of the error itself, `file:line:column`, when Playwright knows it */
+  errorLocation?: string;
+  /** Code frame around the failing line, from `TestError.snippet` */
+  snippet?: string;
+  /** Cleaned stack trace: frames only, the message is not repeated */
   stack: string;
+  /** `TestError.cause` chain, one line per cause */
+  cause?: string;
+  /** Every error after the first, e.g. further `expect.soft` failures */
+  additionalErrors?: string[];
+  /** The step that failed, e.g. `submit form › Click getByRole('button')` */
+  failedStep?: string;
+  /** Test tags, e.g. `@slow` */
+  tags?: string[];
   /** Console output (last N lines) */
   logs: string;
+  /** ARIA snapshot of the page at the time of failure */
+  pageSnapshot?: string;
   /** Attachment paths */
   attachments: string;
   /** Debugging hint */
@@ -149,8 +182,4 @@ export interface FailureContext {
   reproduceCommand: string;
   /** Path to the detailed report file */
   detailsPath?: string;
-  /** Extracted HTML snapshot path */
-  snapshotPath?: string;
-  /** Working server URL from config */
-  workingServerUrl?: string;
 }

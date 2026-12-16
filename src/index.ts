@@ -37,9 +37,10 @@ export {
   formatProgress,
   formatOverflowWarning,
   formatSummary,
+  formatGlobalError,
+  stripAnsi,
 } from './formatter';
 export { getConsoleLogs, truncateLogs } from './logProcessor';
-export { extractHtmlSnapshot } from './traceParser';
 
 /**
  * Resolves this package's reporter module to an absolute path.

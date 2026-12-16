@@ -9,6 +9,8 @@ import {
   formatOverflowWarning,
   formatProgress,
   formatSummary,
+  formatGlobalError,
+  stripAnsi,
 } from '../src/formatter';
 import type { FailureContext, ResolvedOptions } from '../src/types';
 
@@ -96,7 +98,8 @@ describe('formatter', () => {
     });
 
     it('returns empty string if all lines are filtered', () => {
-      const stack = 'node_modules\ninternal/\nplaywright/lib';
+      const stack =
+        'node_modules\n    at node:internal/x:1:1\n    at internal/y.js:1:1\nplaywright/lib';
       const cleaned = cleanStack(stack, 10);
       expect(cleaned).toBe('');
     });
@@ -108,8 +111,8 @@ describe('formatter', () => {
     });
 
     it('skips blank lines while preserving meaningful frames', () => {
-      const stack = 'Error\n\n    at app/test.ts:1:1';
-      expect(cleanStack(stack, 10)).toBe('Error\n    at app/test.ts:1:1');
+      const stack = '\n    at app/test.ts:1:1\n\n    at app/other.ts:2:2';
+      expect(cleanStack(stack, 10)).toBe('    at app/test.ts:1:1\n    at app/other.ts:2:2');
     });
   });
 
@@ -168,12 +171,12 @@ describe('formatter', () => {
         createOptions()
       );
 
-      expect(output).toContain('<project>unknown</project>');
-      expect(output).toContain('<test_id>sample_failure</test_id>');
+      expect(output).not.toContain(' project="');
+      expect(output).toContain('test_id="sample_failure"');
       expect(output).toContain(
         '<failure_source phase="unknown">unknown failure source</failure_source>'
       );
-      expect(output).toContain('**Title Path:** sample test');
+      expect(output).toContain('**Test:** sample test');
     });
   });
 
@@ -197,7 +200,9 @@ describe('formatter', () => {
   describe('formatProgress', () => {
     it('formats XML progress heartbeat', () => {
       const progress = formatProgress(10, 2, 1, 0, 50, 15000);
-      expect(progress).toContain('<agentic_progress passed="10" failed="2" skipped="1" flaky="0" total="50" elapsed="15000ms" />');
+      expect(progress).toContain(
+        '<agentic_progress passed="10" failed="2" skipped="1" flaky="0" total="50" elapsed="15000ms" />'
+      );
     });
   });
 
@@ -249,6 +254,172 @@ describe('formatter', () => {
   });
 });
 
+describe('agent-facing output', () => {
+  describe('stripAnsi', () => {
+    it('removes colour and other CSI sequences', () => {
+      expect(stripAnsi('\u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[?25l')).toBe(
+        'expect(received'
+      );
+    });
+
+    it('returns plain strings untouched and tolerates empty input', () => {
+      expect(stripAnsi('plain')).toBe('plain');
+      expect(stripAnsi('')).toBe('');
+      expect(stripAnsi(undefined as unknown as string)).toBe('');
+    });
+  });
+
+  describe('cleanStack', () => {
+    it('drops the message lines that precede the first frame', () => {
+      const stack =
+        'Error: expect(received).toBe(expected)\nExpected: 1\nReceived: 2\n    at tests/a.spec.ts:2:45\n    at tests/a.spec.ts:1:1';
+      expect(cleanStack(stack, 8)).toBe('    at tests/a.spec.ts:2:45\n    at tests/a.spec.ts:1:1');
+    });
+
+    it('does not let a long message use up the frame budget', () => {
+      const callLog = Array.from({ length: 20 }, (_, i) => `  - waiting ${i}`).join('\n');
+      const stack = `TimeoutError: locator.click\nCall log:\n${callLog}\n    at tests/a.spec.ts:7:56`;
+      expect(cleanStack(stack, 2)).toBe('    at tests/a.spec.ts:7:56');
+    });
+
+    it('keeps user code under a folder named internal', () => {
+      const stack =
+        'Error\n    at fn (/app/src/internal/util.ts:3:9)\n    at node:internal/process:1:1';
+      expect(cleanStack(stack, 8)).toBe('    at fn (/app/src/internal/util.ts:3:9)');
+    });
+
+    it('strips ANSI from frames', () => {
+      expect(cleanStack('\u001b[2m    at a.ts:1:1\u001b[22m', 8)).toBe('    at a.ts:1:1');
+    });
+  });
+
+  describe('buildMarkdownContext', () => {
+    it('prints the error location, code frame, cause, further errors and page snapshot', () => {
+      const markdown = buildMarkdownContext(
+        createFailureContext({
+          errorLocation: 'tests/a.spec.ts:3:43',
+          snippet: '> 3 | expect.soft(1).toBe(2)',
+          cause: 'ECONNRESET',
+          additionalErrors: ['tests/a.spec.ts:3:69\nExpected: "b"'],
+          pageSnapshot: '- text: hi',
+          stack: '',
+        }),
+        createOptions()
+      );
+
+      expect(markdown).toContain('**Location:** `tests/a.spec.ts:3:43`');
+      expect(markdown).toContain('**Code:**\n```text\n> 3 | expect.soft(1).toBe(2)\n```');
+      expect(markdown).toContain('**Caused by:**\n```text\nECONNRESET\n```');
+      expect(markdown).toContain('**Further errors (1):**\n```text\ntests/a.spec.ts:3:69');
+      expect(markdown).toContain('**Page Snapshot (ARIA):**\n```yaml\n- text: hi\n```');
+      expect(markdown).not.toContain('**Stack:**');
+    });
+
+    it('falls back to the test location and leaves out what the attributes carry', () => {
+      const markdown = buildMarkdownContext(createFailureContext(), createOptions());
+
+      expect(markdown).toContain('**Location:** `sample.spec.ts:12`');
+      for (const repeated of [
+        '**File:**',
+        '**Duration:**',
+        '**Project:**',
+        '**Test ID:**',
+        '**Failure Source:**',
+      ]) {
+        expect(markdown).not.toContain(repeated);
+      }
+      expect(markdown).not.toContain('Further errors');
+    });
+
+    it('omits an empty further-errors list', () => {
+      const markdown = buildMarkdownContext(
+        createFailureContext({ additionalErrors: [] }),
+        createOptions()
+      );
+      expect(markdown).not.toContain('Further errors');
+    });
+  });
+
+  describe('formatFailure', () => {
+    it('prints tags and the failed step', () => {
+      const output = formatFailure(
+        createFailureContext({
+          tags: ['@slow', '@auth'],
+          failedStep: "submit › Click getByRole('button')",
+        }),
+        createOptions()
+      );
+
+      expect(output).toContain('tags="@slow @auth"');
+      expect(output).toContain(
+        '<failed_step>submit › Click getByRole(&apos;button&apos;)</failed_step>'
+      );
+    });
+
+    it('omits tags when there are none', () => {
+      expect(formatFailure(createFailureContext({ tags: [] }), createOptions())).not.toContain(
+        'tags='
+      );
+    });
+
+    it('prints a flaky test as a compact flaky_test block', () => {
+      const output = formatFailure(
+        createFailureContext({
+          outcome: 'flaky',
+          detailsPath: 'test-results/x-details.xml',
+          failedStep: 'Click',
+        }),
+        createOptions()
+      );
+
+      expect(output.startsWith('  <flaky_test id="sample_failure"')).toBe(true);
+      expect(output).toContain('<error_summary>Expected value</error_summary>');
+      expect(output).toContain('<failed_step>Click</failed_step>');
+      expect(output).toContain('<details_file>test-results/x-details.xml</details_file>');
+      expect(output).not.toContain('context_markdown');
+      expect(output.trimEnd().endsWith('</flaky_test>')).toBe(true);
+    });
+  });
+
+  describe('formatGlobalError', () => {
+    it('prints location, code frame and stack', () => {
+      const output = formatGlobalError({
+        message: 'SyntaxError: Unexpected token <',
+        location: 'tests/bad.spec.ts:1:76',
+        snippet: '> 1 | const a = ;',
+        stack: '    at tests/bad.spec.ts:1:76',
+      });
+
+      expect(output).toContain('<global_error location="tests/bad.spec.ts:1:76">');
+      expect(output).toContain('<error_summary>SyntaxError: Unexpected token &lt;</error_summary>');
+      expect(output).toContain('**Code:**');
+      expect(output).toContain('**Stack:**');
+      expect(output).toContain('**Hint:**');
+    });
+
+    it('works with only a message', () => {
+      const output = formatGlobalError({ message: 'worker crashed' });
+
+      expect(output).toContain('<global_error>');
+      expect(output).not.toContain('**Location:**');
+      expect(output).not.toContain('**Code:**');
+    });
+  });
+
+  describe('header and summary', () => {
+    it('puts the server in the header and omits an empty project', () => {
+      expect(formatHeader(2, 1, '', 'http://localhost:3000')).toContain(
+        '<suite_info total="2" workers="1" server="http://localhost:3000" />'
+      );
+    });
+
+    it('reports global errors in the summary only when there are some', () => {
+      expect(formatSummary('failed', 0, 0, 0, 0, 0, 2)).toContain('global_errors="2"');
+      expect(formatSummary('passed', 1, 0, 0, 0, 5)).not.toContain('global_errors');
+    });
+  });
+});
+
 function createFailureContext(overrides: Partial<FailureContext> = {}): FailureContext {
   return {
     failureId: 'sample_failure',
@@ -284,5 +455,6 @@ function createOptions(): ResolvedOptions {
     previousReportsPolicy: 'prompt',
     exitOnExceedingMaxFailures: false,
     outputStream: process.stdout,
+    maxSnapshotChars: 1500,
   };
 }
