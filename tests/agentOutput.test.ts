@@ -573,4 +573,171 @@ describe('agent-facing reporter output', () => {
       }
     });
   });
+  describe('0.8.0: repeats, retries, call logs and the manifest', () => {
+    const manifest = () =>
+      JSON.parse(vi.mocked(fs.writeFileSync).mock.calls.at(-1)![1] as string) as Record<
+        string,
+        unknown
+      > & { failures: Array<Record<string, unknown>> };
+    const inProject = (project: string, overrides: Record<string, unknown> = {}) =>
+      makeTest({
+        id: `${project}-id`,
+        titlePath: () => ['', project, 'tests/a.spec.ts', 'equality'],
+        parent: { project: () => ({ name: project }) },
+        ...overrides,
+      });
+
+    it('prints an identical failure in another project as a one-line repeat', async () => {
+      reporter = new AgenticReporter({ outputStream, progressInterval: false });
+      reporter.onBegin(config(), suite());
+      reporter.onTestEnd(inProject('chromium'), makeResult());
+      reporter.onTestEnd(inProject('firefox'), makeResult());
+      reporter.onTestEnd(
+        inProject('webkit'),
+        makeResult({ error: { message: 'a different error' } })
+      );
+      await reporter.onEnd({ status: 'failed' } as Parameters<AgenticReporter['onEnd']>[0]);
+      const output = await streamToString(outputStream);
+
+      expect(output.match(/<failure /g)).toHaveLength(2);
+      expect(output).toMatch(
+        /<repeated_failure [^>]*project="firefox"[^>]*same_as="[^"]*chromium[^"]*"/
+      );
+      // The title path leaves out the project, which the attribute carries.
+      expect(output).toContain('**Test:** tests/a.spec.ts › equality');
+
+      const failures = manifest().failures;
+      expect(failures).toHaveLength(3);
+      expect(failures[1].sameAs).toEqual(expect.stringContaining('chromium'));
+      expect(failures[0].sameAs).toBeUndefined();
+      expect(failures[2].sameAs).toBeUndefined();
+    });
+
+    it('records each failure in the manifest, including suppressed ones', async () => {
+      reporter = new AgenticReporter({
+        outputStream,
+        progressInterval: false,
+        maxFailures: 1,
+        exitOnExceedingMaxFailures: false,
+      });
+      reporter.onBegin(config(), suite());
+      reporter.onTestEnd(inProject('chromium'), makeResult());
+      reporter.onTestEnd(
+        inProject('chromium', {
+          id: 'second',
+          title: 'second',
+          location: { file: SPEC, line: 9, column: 1 },
+        }),
+        makeResult({ error: { message: 'boom' } })
+      );
+      await reporter.onEnd({ status: 'failed' } as Parameters<AgenticReporter['onEnd']>[0]);
+
+      const failures = manifest().failures;
+      expect(failures[0]).toMatchObject({
+        testId: 'chromium-id',
+        title: 'tests/a.spec.ts › equality',
+        project: 'chromium',
+        file: 'tests/a.spec.ts',
+        line: 2,
+        location: 'tests/a.spec.ts:2:45',
+        errorType: 'assertion',
+        message: expect.stringContaining('Expected: 2'),
+        attempts: 1,
+        detailsPath: expect.stringContaining('-details.xml'),
+      });
+      expect(failures[0].message).not.toContain(ESC);
+      // Past the ceiling: recorded, but no details file was written.
+      expect(failures[1]).toMatchObject({ testId: 'second', message: 'boom' });
+      expect(failures[1].detailsPath).toBeUndefined();
+    });
+
+    it('drops a failure from the manifest when the test later passes on retry', async () => {
+      reporter = new AgenticReporter({ outputStream, progressInterval: false });
+      reporter.onBegin(config(), suite());
+      const failed = makeResult({ retry: 0 });
+      const flaky = inProject('chromium', { retries: 0 });
+      reporter.onTestEnd(flaky, failed);
+      const passed = makeResult({ status: 'passed', retry: 1 });
+      reporter.onTestEnd(inProject('chromium', { results: [failed, passed] }), passed);
+      await reporter.onEnd({ status: 'passed' } as Parameters<AgenticReporter['onEnd']>[0]);
+
+      expect(manifest().failures).toEqual([]);
+      expect(manifest().flakyTests).toEqual(['chromium-id']);
+    });
+
+    it('says when every retry failed the same way', async () => {
+      const attempts = [0, 1, 2].map((retry) => makeResult({ retry }));
+      const output = await run(attempts[2], makeTest({ retries: 2, results: attempts }));
+
+      expect(output).toContain('attempts="3"');
+      expect(output).toContain('**Retries:** Failed all 3 attempts with the same error');
+    });
+
+    it('lists earlier errors when retries failed differently, three at most', async () => {
+      const attempts = [0, 1, 2, 3, 4].map((retry) =>
+        makeResult({
+          retry,
+          error:
+            retry === 4
+              ? { message: 'final' }
+              : retry === 0
+                ? { value: 'x'.repeat(300) }
+                : { message: `attempt ${retry}\nsecond line` },
+        })
+      );
+      const output = await run(attempts[4], makeTest({ retries: 4, results: attempts }));
+
+      expect(output).toContain('Failed 5 attempts with 5 different errors');
+      expect(output).toContain(`- ${'x'.repeat(200)}[...truncated]`);
+      expect(output).toContain('- attempt 1\n');
+      expect(output).not.toContain('second line');
+      expect(output).not.toContain('- attempt 3');
+      expect(output).not.toContain('- final');
+    });
+
+    it('counts an attempt with no error as unknown, and ignores later or passed results', async () => {
+      const first = makeResult({ retry: 0, error: undefined });
+      const final = makeResult({ retry: 1 });
+      const later = makeResult({ retry: 2 });
+      const skipped = makeResult({ retry: 0, status: 'skipped' });
+      const output = await run(final, makeTest({ retries: 1, results: [skipped, first, later] }));
+
+      expect(output).toContain('attempts="2"');
+      expect(output).toContain('- Unknown error');
+    });
+
+    it('shortens a long call log on stdout and keeps it whole in the details file', async () => {
+      const callLog = Array.from({ length: 30 }, (_, i) => `  - retry ${i}`).join('\n');
+      const message = `TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n${callLog}`;
+      const output = await run(
+        makeResult({
+          error: { message },
+          errors: [{ message }, { message: `second\nCall log:\n${callLog}` }],
+        })
+      );
+
+      expect(output).toContain('  - … 24 more lines');
+      expect(output).not.toContain('retry 10');
+      const details = vi.mocked(fs.promises.writeFile).mock.calls[0][1] as string;
+      expect(details).toContain('retry 10');
+      expect(details).not.toContain('more lines');
+      expect(manifest().failures[0].message).toContain('  - … 24 more lines');
+    });
+
+    it('leaves the error-context attachment out when its snapshot is inline', async () => {
+      vi.mocked(fs.existsSync).mockReturnValue(true);
+      const attachments = [
+        { name: 'error-context', body: undefined, path: 'error-context.md' },
+        { name: 'trace', path: 'trace.zip' },
+      ];
+      vi.mocked(fs.readFileSync).mockReturnValue('```yaml\n- text: hi\n```');
+      const shown = await run(makeResult({ attachments }));
+      expect(shown).not.toContain('- error-context');
+      expect(shown).toContain('- trace (exists)');
+
+      outputStream = new PassThrough();
+      const hidden = await run(makeResult({ attachments }), makeTest(), { maxSnapshotChars: 0 });
+      expect(hidden).toContain('- error-context (exists)');
+    });
+  });
 });

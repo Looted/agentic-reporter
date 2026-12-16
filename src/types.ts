@@ -54,6 +54,11 @@ export interface AgenticReporterOptions {
    */
   maxSnapshotChars?: number;
   /**
+   * Lines of a Playwright "Call log:" kept in each error on stdout: the first
+   * two and the rest from the end. The details file keeps it whole. Default: 6.
+   */
+  maxCallLogLines?: number;
+  /**
    * Error classification patterns checked before the built-in ones. The first
    * match wins, so these take precedence over `DEFAULT_HINT_PATTERNS`.
    */
@@ -79,6 +84,7 @@ export type ResolvedOptions = Required<
     | 'manifestPath'
     | 'hintPatterns'
     | 'maxSnapshotChars'
+    | 'maxCallLogLines'
   >
 > & {
   maxFailures: number;
@@ -88,6 +94,7 @@ export type ResolvedOptions = Required<
   manifestPath?: string;
   hintPatterns?: HintPattern[];
   maxSnapshotChars: number;
+  maxCallLogLines: number;
 };
 
 /** Non-interactive behavior for previous failure reports */
@@ -166,6 +173,10 @@ export interface FailureContext {
   additionalErrors?: string[];
   /** The step that failed, e.g. `submit form › Click getByRole('button')` */
   failedStep?: string;
+  /** Failed attempts so far, including this one. Printed when above 1. */
+  attempts?: number;
+  /** Whether the retries failed the same way, and the earlier errors if not */
+  attemptsSummary?: string;
   /** Test tags, e.g. `@slow` */
   tags?: string[];
   /** Console output (last N lines) */
@@ -182,4 +193,29 @@ export interface FailureContext {
   reproduceCommand: string;
   /** Path to the detailed report file */
   detailsPath?: string;
+}
+
+/** One failure in the run manifest's `failures` list */
+export interface ManifestFailure {
+  /** Playwright test id, as in `failedTests` */
+  testId: string;
+  /** Title path, e.g. `checkout.spec.ts › pay` */
+  title: string;
+  project: string;
+  /** Test file, relative to the config directory */
+  file: string;
+  /** Line of the test declaration */
+  line: number;
+  /** `file:line:column` of the error itself, when known */
+  location?: string;
+  errorType: ErrorType;
+  phase: FailurePhase;
+  /** Error message, ANSI-free, call log shortened, capped at 500 characters */
+  message: string;
+  /** Failed attempts, including the final one */
+  attempts: number;
+  /** Details file, when one was written (not for failures past `maxFailures`) */
+  detailsPath?: string;
+  /** Failure id of the identical failure in another project, when this repeats it */
+  sameAs?: string;
 }

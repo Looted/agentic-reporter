@@ -46,6 +46,13 @@ export const DEFAULT_HINT_PATTERNS: HintPattern[] = [
 
   // Timeout errors
   {
+    // The whole test, or a hook, ran out of time. Raising an action timeout
+    // does nothing for this; what matters is where it was when time ran out.
+    pattern: /(?:test|hook|fixture)[^\n]*timeout of \d+ms exceeded/i,
+    hint: 'The test ran past its overall timeout. Find the action it was stuck on (further errors, failed step or code frame); raise the test timeout only if the test is legitimately slow.',
+    type: 'timeout',
+  },
+  {
     pattern: /timeout/i,
     hint: 'Selector missing/hidden? Check element visibility, increase timeout, or verify the page loaded.',
     type: 'timeout',

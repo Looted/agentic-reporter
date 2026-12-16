@@ -47,6 +47,7 @@ export default defineConfig({
 | `checkPreviousReports`       | boolean        | false   | Prompt to continue if previous failures exist |
 | `previousReportsPolicy`      | string         | prompt  | `prompt`, `warn`, `fail`, or `ignore`         |
 | `exitOnExceedingMaxFailures` | boolean        | true    | Stop the run when `maxFailures` is exceeded, the way Ctrl-C does: teardown, web server shutdown and the final summary still run. When false the run continues with further failure details suppressed |
+| `maxCallLogLines`            | number         | 6       | Lines of a Playwright call log kept per error on stdout (first two, then the last ones); the details file keeps it whole |
 | `maxSnapshotChars`           | number         | 1500    | Characters of the page's ARIA snapshot inlined per failure; 0 to omit. The details file keeps it whole |
 | `progressInterval`           | number/boolean | 60000   | Interval in ms to emit an XML progress update |
 | `outputStream`               | WritableStream | stdout  | Custom output stream                          |
@@ -125,6 +126,21 @@ agenticReporter({ manifestPath: 'agentic-run-manifest.{project}.json' });
   "passed": 42,
   "failed": 2,
   "failedTests": ["e1a2b3c4", "7f3d9a2b"],
+  "failures": [
+    {
+      "testId": "e1a2b3c4",
+      "title": "checkout.spec.ts › pay",
+      "project": "chromium",
+      "file": "tests/checkout.spec.ts",
+      "line": 24,
+      "location": "tests/checkout.spec.ts:31:49",
+      "errorType": "assertion",
+      "phase": "assertion",
+      "message": "Error: expect(locator).toBeVisible() failed …",
+      "attempts": 3,
+      "detailsPath": "test-results/checkout_pay_1a2b3c4d-details.xml"
+    }
+  ],
   "flaky": 1,
   "flakyTests": ["9z8y7x6w"],
   "skipped": 0,
@@ -144,6 +160,7 @@ agenticReporter({ manifestPath: 'agentic-run-manifest.{project}.json' });
 | `project`       | The first active project. Kept for single-project manifests; read `projects` to know the run's real scope. |
 | `projects`      | Every project that actually ran, taken from the test suite. A `--project=alpha` run lists only `alpha`, even though the config defines more. |
 | `failed` / `failedTests`   | Failures on their final attempt. Always `failed === failedTests.length`. |
+| `failures`      | One entry per id in `failedTests`, in the same order: what failed, where, and the shortened message, so a script can act without parsing stdout. `detailsPath` is absent for failures past `maxFailures`; `sameAs` names the first failure when this one repeats it in another project. |
 | `flaky` / `flakyTests`     | Tests that failed and then passed on a retry. These are **not** also counted under `failed` / `failedTests`. |
 | `skipped`       | Tests Playwright reported as skipped, including `test.skip`, `test.fixme` and a skipped `describe` block. |
 | `notRun`        | Tests that produced no outcome. Zero on a completed run; non-zero while `status` is `"running"`, and when a run is cut short by `maxFailures` or a crash. |
@@ -219,6 +236,17 @@ Error: element(s) not found</error_summary>
   <result_summary status="failed" passed="43" failed="1" skipped="0" flaky="1" duration="14520ms" />
 </test_run>
 ````
+
+A test that fails the same way in another project prints one line instead of a
+second block:
+
+```xml
+  <repeated_failure id="firefox_checkout_pay_9f8e7d6c" type="assertion" source="assertion" project="firefox" test_id="c3d4…" file="tests/checkout.spec.ts" line="24" duration="5300ms" retry="0" same_as="checkout_pay_1a2b3c4d" details_file="test-results/firefox_checkout_pay_9f8e7d6c-details.xml" />
+```
+
+A failure retried more than once carries `attempts="n"` and a `**Retries:**`
+line saying whether every attempt failed the same way. Long Playwright call
+logs are shortened to their first and last lines (`maxCallLogLines`).
 
 Further sections appear when they apply: `**Stack:**` (frames beyond the code
 frame), `**Caused by:**` (the `Error.cause` chain), `**Further errors (n):**`

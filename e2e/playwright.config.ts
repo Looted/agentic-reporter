@@ -5,7 +5,9 @@ import * as path from 'path';
 export default {
   testDir: process.env.E2E_TEST_DIR ?? 'fixtures',
   outputDir: path.join(__dirname, 'test-results'),
-  retries: process.env.E2E_MAX_FAILURES ? 0 : 1,
+  retries: Number(process.env.E2E_RETRIES ?? (process.env.E2E_MAX_FAILURES ? 0 : 1)),
+  // Two projects for the cross-project repeat check; one otherwise.
+  projects: (process.env.E2E_PROJECTS ?? 'one').split(',').map((name) => ({ name })),
   workers: 1,
   globalTeardown: path.join(__dirname, 'teardown.ts'),
   reporter: [

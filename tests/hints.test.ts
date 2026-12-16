@@ -117,7 +117,18 @@ describe('classification regressions', () => {
     ['Error: read ECONNRESET', 'network'],
     ['page.goto: net::ERR_CONNECTION_REFUSED', 'network'],
     ['Request failed with status 503', 'network'],
+    ['Test timeout of 30000ms exceeded.', 'timeout'],
   ] as const)('classifies %j as %s', (message, expected) => {
     expect(classifyError(message).type).toBe(expected);
   });
+});
+
+it('tells a test timeout apart from an action timeout', () => {
+  expect(classifyError('Test timeout of 30000ms exceeded.').hint).toContain('overall timeout');
+  expect(
+    classifyError('Test timeout of 60000ms exceeded while running "beforeEach" hook.').hint
+  ).toContain('overall timeout');
+  expect(classifyError('locator.click: Timeout 5000ms exceeded.').hint).not.toContain(
+    'overall timeout'
+  );
 });

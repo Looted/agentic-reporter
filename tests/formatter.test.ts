@@ -10,7 +10,9 @@ import {
   formatProgress,
   formatSummary,
   formatGlobalError,
+  formatRepeatedFailure,
   stripAnsi,
+  truncateCallLog,
 } from '../src/formatter';
 import type { FailureContext, ResolvedOptions } from '../src/types';
 
@@ -420,6 +422,89 @@ describe('agent-facing output', () => {
   });
 });
 
+describe('0.8.0 output', () => {
+  describe('truncateCallLog', () => {
+    const log = (n: number) =>
+      [
+        'TimeoutError: locator.click: Timeout 2000ms exceeded.',
+        'Call log:',
+        ...Array.from({ length: n }, (_, i) => `  - line ${i}`),
+      ].join('\n');
+
+    it('keeps the first two and the last lines and says how many were dropped', () => {
+      const out = truncateCallLog(log(20), 6);
+      expect(out).toBe(
+        [
+          'TimeoutError: locator.click: Timeout 2000ms exceeded.',
+          'Call log:',
+          '  - line 0',
+          '  - line 1',
+          '  - … 14 more lines',
+          '  - line 16',
+          '  - line 17',
+          '  - line 18',
+          '  - line 19',
+        ].join('\n')
+      );
+    });
+
+    it('keeps what follows the call log', () => {
+      const message = `${log(5)}\n\nError: element(s) not found`;
+      expect(truncateCallLog(message, 3)).toContain('\n\nError: element(s) not found');
+      expect(truncateCallLog(message, 3)).toContain('  - … 2 more lines');
+    });
+
+    it('says "line" for one dropped line', () => {
+      expect(truncateCallLog(log(4), 3)).toContain('  - … 1 more line\n');
+    });
+
+    it('handles limits below the two head lines', () => {
+      expect(truncateCallLog(log(4), 1)).toBe(
+        [
+          'TimeoutError: locator.click: Timeout 2000ms exceeded.',
+          'Call log:',
+          '  - line 0',
+          '  - … 3 more lines',
+        ].join('\n')
+      );
+      expect(truncateCallLog(log(2), -1)).toContain('  - … 2 more lines');
+    });
+
+    it('leaves short logs, messages without one, and an infinite limit alone', () => {
+      expect(truncateCallLog(log(6), 6)).toBe(log(6));
+      expect(truncateCallLog('plain error', 2)).toBe('plain error');
+      expect(truncateCallLog(log(50), Infinity)).toBe(log(50));
+      expect(truncateCallLog('', 2)).toBe('');
+    });
+  });
+
+  it('prints attempts above one and the retries line', () => {
+    const output = formatFailure(
+      createFailureContext({
+        attempts: 3,
+        attemptsSummary: 'Failed all 3 attempts with the same error.',
+      }),
+      createOptions()
+    );
+    expect(output).toContain('attempts="3"');
+    expect(output).toContain('**Retries:** Failed all 3 attempts with the same error.');
+    expect(formatFailure(createFailureContext({ attempts: 1 }), createOptions())).not.toContain(
+      'attempts='
+    );
+  });
+
+  it('formats a repeated failure as one line pointing at the first', () => {
+    const output = formatRepeatedFailure(
+      createFailureContext({ projectName: 'firefox', detailsPath: 'test-results/x-details.xml' }),
+      'first_id'
+    );
+    expect(output).toBe(
+      '  <repeated_failure id="sample_failure" type="assertion" source="assertion" project="firefox" test_id="sample-test-id" file="sample.spec.ts" line="12" duration="34ms" retry="0" same_as="first_id" details_file="test-results/x-details.xml" />'
+    );
+    expect(formatRepeatedFailure(createFailureContext(), 'first_id')).not.toContain('details_file');
+  });
+});
+
 function createFailureContext(overrides: Partial<FailureContext> = {}): FailureContext {
   return {
     failureId: 'sample_failure',
@@ -456,5 +541,6 @@ function createOptions(): ResolvedOptions {
     exitOnExceedingMaxFailures: false,
     outputStream: process.stdout,
     maxSnapshotChars: 1500,
+    maxCallLogLines: 6,
   };
 }
