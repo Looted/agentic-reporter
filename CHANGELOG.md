@@ -35,11 +35,14 @@ real Playwright run, and CI now runs a smoke test on Playwright 1.40 and latest.
 
 ### Changed (behaviour)
 
-- **`exitOnExceedingMaxFailures` now defaults to `false`.** Exiting from a
-  reporter skips `globalTeardown`, web server shutdown and pending detail-file
-  writes. Past the ceiling the run continues with details suppressed; to stop
-  the run, use Playwright's `maxFailures` or `-x`. Set the option to `true` to
-  keep the old behaviour.
+- **Stopping at `maxFailures` no longer skips teardown.** The reporter used to
+  call `process.exit(1)`, which skipped `globalTeardown`, web server shutdown
+  and pending detail-file writes. It now stops the run the way Ctrl-C does, by
+  emitting `SIGINT` to Playwright's runner, so all of those still run and the
+  summary is printed by `onEnd`. The run is reported as `failed`, a test cut off
+  mid-run counts as `notRun` rather than `failed`, and the exit code is non-zero
+  (Playwright's own: 130 on recent versions, 1 on older ones). The default is
+  unchanged. Outside Playwright's runner it still exits as before.
 - **Hint classification fixed.** Status-code patterns need word boundaries, so
   `expect(1500).toBe(1501)` is no longer a "server error". Assertion patterns
   are checked before the generic timeout one, so a failed `toBeVisible` no

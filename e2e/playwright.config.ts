@@ -5,7 +5,16 @@ import * as path from 'path';
 export default {
   testDir: process.env.E2E_TEST_DIR ?? 'fixtures',
   outputDir: path.join(__dirname, 'test-results'),
-  retries: 1,
+  retries: process.env.E2E_MAX_FAILURES ? 0 : 1,
   workers: 1,
-  reporter: [[path.join(__dirname, '..', 'dist', 'reporter.js'), { progressInterval: false }]],
+  globalTeardown: path.join(__dirname, 'teardown.ts'),
+  reporter: [
+    [
+      path.join(__dirname, '..', 'dist', 'reporter.js'),
+      {
+        progressInterval: false,
+        maxFailures: process.env.E2E_MAX_FAILURES ? Number(process.env.E2E_MAX_FAILURES) : false,
+      },
+    ],
+  ],
 };

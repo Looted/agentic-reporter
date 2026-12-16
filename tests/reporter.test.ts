@@ -32,6 +32,14 @@ const mockExit = vi.spyOn(process, 'exit').mockImplementation(() => {
   return undefined as never;
 });
 
+// Outside Playwright's runner nothing listens for SIGINT, so the overflow guard
+// takes its fallback: finalize and exit. Pinned here so these tests do not
+// depend on whether the test runner happens to install a SIGINT handler. The
+// SIGINT path is covered in agentOutput.test.ts.
+const realListenerCount = process.listenerCount.bind(process);
+vi.spyOn(process, 'listenerCount').mockImplementation(((event: string) =>
+  event === 'SIGINT' ? 0 : realListenerCount(event)) as never);
+
 describe('AgenticReporter', () => {
   let outputStream: PassThrough;
   let reporter: AgenticReporter;
@@ -782,7 +790,7 @@ describe('AgenticReporter', () => {
     expect(fs.promises.writeFile).not.toHaveBeenCalled();
   });
 
-  it('exits when max failures exceeded and exitOnExceedingMaxFailures is true', () => {
+  it('exits when max failures are exceeded outside Playwright\'s runner', () => {
     reporter = new AgenticReporter({
       outputStream,
       maxFailures: 1,

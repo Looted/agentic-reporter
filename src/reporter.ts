@@ -71,7 +71,7 @@ const DEFAULTS: ResolvedOptions = {
   enableDetailedReport: true,
   checkPreviousReports: false,
   previousReportsPolicy: 'prompt',
-  exitOnExceedingMaxFailures: false,
+  exitOnExceedingMaxFailures: true,
   progressInterval: 60000,
   maxSnapshotChars: 1500,
   outputStream: process.stdout,
@@ -173,6 +173,7 @@ class AgenticReporter implements Reporter {
   private workingServerUrl?: string;
   private suppressedCount = 0;
   private globalErrorCount = 0;
+  private stopRequested = false;
   private outputDir = 'test-results';
   private rootDir = process.cwd();
   private readonly runId = `agentic-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -251,6 +252,37 @@ class AgenticReporter implements Reporter {
     }
   }
 
+  /**
+   * Stop the run once the failure ceiling is exceeded.
+   *
+   * This used to call `process.exit(1)`, which skipped `globalTeardown`, web
+   * server shutdown, Playwright's own cleanup and our pending detail-file
+   * writes. Playwright stops a run cleanly on Ctrl-C: it stops the workers, runs
+   * teardown and calls `onEnd`. Emitting `SIGINT` on the process takes that same
+   * path. It is an event rather than a real signal, so it behaves the same on
+   * Windows, where `process.kill(pid, 'SIGINT')` would terminate the process.
+   *
+   * Every Playwright version in the peer range listens for `SIGINT` in the
+   * runner (checked on 1.40 and 1.66). When nothing listens, the reporter is
+   * not running under Playwright's runner and there is no cleanup to take part
+   * in, so it falls back to finalizing and exiting.
+   */
+  private stopRun(): void {
+    if (this.stopRequested) return;
+    this.stopRequested = true;
+
+    if (process.listenerCount('SIGINT') > 0) {
+      process.emit('SIGINT', 'SIGINT');
+      return;
+    }
+
+    this.printFooter('failed');
+    if (this.options.enableDetailedReport) {
+      this.writeRunManifest('failed');
+    }
+    process.exit(1);
+  }
+
   private emitProgress(): void {
     const elapsed = Date.now() - this.startTime;
     this.write(
@@ -325,6 +357,12 @@ class AgenticReporter implements Reporter {
       return;
     }
 
+    // A test cut off by our own stop request did not fail: it never finished.
+    // Leaving it out of every bucket reports it as `notRun`, which is the truth.
+    if (this.stopRequested && result.status === 'interrupted') {
+      return;
+    }
+
     // Failure Case
     // Only count/emit if this is the final attempt
     const retries = test.retries ?? 0;
@@ -348,14 +386,7 @@ class AgenticReporter implements Reporter {
       // The `<overflow_warning>` in the footer says what was suppressed; a
       // separate plain-text notice here only repeated it.
       if (this.options.exitOnExceedingMaxFailures) {
-        // Clean exit
-        this.printFooter('failed');
-        // Finalize the manifest before leaving the process, otherwise it stays frozen
-        // at the `onBegin` snapshot with every counter at zero.
-        if (this.options.enableDetailedReport) {
-          this.writeRunManifest('failed');
-        }
-        process.exit(1);
+        this.stopRun();
       }
 
       // Keep running, but stop spending tokens on further detail blocks.
@@ -398,11 +429,15 @@ class AgenticReporter implements Reporter {
       this.progressTimer = undefined;
     }
 
+    // Stopping the run ourselves makes Playwright report it as interrupted. To a
+    // reader the run failed: the failure ceiling was exceeded.
+    const status = this.stopRequested && result.status === 'interrupted' ? 'failed' : result.status;
+
     const finalize = (): void => {
       if (this.options.enableDetailedReport) {
-        this.writeRunManifest(result.status);
+        this.writeRunManifest(status);
       }
-      this.printFooter(result.status);
+      this.printFooter(status);
     };
 
     if (this.pendingFileOps.length === 0) {

@@ -46,7 +46,7 @@ export default defineConfig({
 | `manifestPath`               | string         | -       | Custom run manifest path; see [Run Manifest](#run-manifest) |
 | `checkPreviousReports`       | boolean        | false   | Prompt to continue if previous failures exist |
 | `previousReportsPolicy`      | string         | prompt  | `prompt`, `warn`, `fail`, or `ignore`         |
-| `exitOnExceedingMaxFailures` | boolean        | false   | Call `process.exit(1)` when `maxFailures` is exceeded. This skips `globalTeardown` and web server shutdown; to stop a run, prefer Playwright's own `maxFailures` / `-x` |
+| `exitOnExceedingMaxFailures` | boolean        | true    | Stop the run when `maxFailures` is exceeded, the way Ctrl-C does: teardown, web server shutdown and the final summary still run. When false the run continues with further failure details suppressed |
 | `maxSnapshotChars`           | number         | 1500    | Characters of the page's ARIA snapshot inlined per failure; 0 to omit. The details file keeps it whole |
 | `progressInterval`           | number/boolean | 60000   | Interval in ms to emit an XML progress update |
 | `outputStream`               | WritableStream | stdout  | Custom output stream                          |

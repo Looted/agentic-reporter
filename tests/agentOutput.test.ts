@@ -482,13 +482,95 @@ describe('agent-facing reporter output', () => {
     });
   });
 
-  it('does not exit by default when maxFailures is exceeded', async () => {
-    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
-    reporter = new AgenticReporter({ outputStream, progressInterval: false, maxFailures: 1 });
-    reporter.onBegin(config(), suite());
-    reporter.onTestEnd(makeTest(), makeResult());
-    reporter.onTestEnd(makeTest({ id: 'other' }), makeResult());
-    expect(exit).not.toHaveBeenCalled();
-    exit.mockRestore();
+  describe('stopping at maxFailures', () => {
+    // Under Playwright's runner something always listens for SIGINT (checked on
+    // 1.40 and 1.66). Emitting it stops the run the way Ctrl-C does, so
+    // globalTeardown and onEnd still run.
+    const underRunner = () => {
+      const listeners = vi
+        .spyOn(process, 'listenerCount')
+        .mockImplementation(((event: string) => (event === 'SIGINT' ? 1 : 0)) as never);
+      const emit = vi.spyOn(process, 'emit').mockImplementation((() => true) as never);
+      const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+      return {
+        emit,
+        exit,
+        restore: () => {
+          listeners.mockRestore();
+          emit.mockRestore();
+          exit.mockRestore();
+        },
+      };
+    };
+
+    it('asks Playwright to stop instead of exiting the process', async () => {
+      const spies = underRunner();
+      try {
+        reporter = new AgenticReporter({ outputStream, progressInterval: false, maxFailures: 1 });
+        reporter.onBegin(config(), suite([makeTest(), makeTest(), makeTest(), makeTest()]));
+        reporter.onTestEnd(makeTest({ id: 'a' }), makeResult());
+        expect(spies.emit).not.toHaveBeenCalled();
+
+        reporter.onTestEnd(makeTest({ id: 'b' }), makeResult());
+        reporter.onTestEnd(makeTest({ id: 'c' }), makeResult());
+
+        // Once, however many failures follow; a second SIGINT force-quits.
+        expect(spies.emit).toHaveBeenCalledTimes(1);
+        expect(spies.emit).toHaveBeenCalledWith('SIGINT', 'SIGINT');
+        expect(spies.exit).not.toHaveBeenCalled();
+
+        // The test that was running when the stop landed did not fail.
+        reporter.onTestEnd(makeTest({ id: 'd' }), makeResult({ status: 'interrupted' }));
+
+        await reporter.onEnd({ status: 'interrupted' } as Parameters<AgenticReporter['onEnd']>[0]);
+        const output = await streamToString(outputStream);
+
+        // The footer comes from onEnd, after teardown, and the stop reads as a failure.
+        expect(output.match(/<result_summary/g)).toHaveLength(1);
+        expect(output).toContain('<result_summary status="failed" passed="0" failed="3"');
+        expect(output).toContain('Execution aborted');
+
+        const manifest = JSON.parse(vi.mocked(fs.writeFileSync).mock.calls.at(-1)![1] as string);
+        expect(manifest).toMatchObject({ status: 'failed', failed: 3, suppressed: 2, notRun: 1 });
+      } finally {
+        spies.restore();
+      }
+    });
+
+    it('reports an interruption it did not cause as interrupted', async () => {
+      const spies = underRunner();
+      try {
+        reporter = new AgenticReporter({ outputStream, progressInterval: false, maxFailures: 1 });
+        reporter.onBegin(config(), suite([makeTest()]));
+        reporter.onTestEnd(makeTest(), makeResult({ status: 'interrupted' }));
+        await reporter.onEnd({ status: 'interrupted' } as Parameters<AgenticReporter['onEnd']>[0]);
+        const output = await streamToString(outputStream);
+
+        expect(spies.emit).not.toHaveBeenCalled();
+        expect(output).toContain('<result_summary status="interrupted" passed="0" failed="1"');
+      } finally {
+        spies.restore();
+      }
+    });
+
+    it('keeps the run going when exitOnExceedingMaxFailures is false', () => {
+      const spies = underRunner();
+      try {
+        reporter = new AgenticReporter({
+          outputStream,
+          progressInterval: false,
+          maxFailures: 1,
+          exitOnExceedingMaxFailures: false,
+        });
+        reporter.onBegin(config(), suite());
+        reporter.onTestEnd(makeTest(), makeResult());
+        reporter.onTestEnd(makeTest({ id: 'other' }), makeResult());
+
+        expect(spies.emit).not.toHaveBeenCalled();
+        expect(spies.exit).not.toHaveBeenCalled();
+      } finally {
+        spies.restore();
+      }
+    });
   });
 });

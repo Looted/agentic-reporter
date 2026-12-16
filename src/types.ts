@@ -22,11 +22,11 @@ export interface AgenticReporterOptions {
   /** Behavior when previous failure reports exist (default: prompt) */
   previousReportsPolicy?: PreviousReportsPolicy;
   /**
-   * Call `process.exit(1)` as soon as `maxFailures` is exceeded (default: false).
+   * Stop the run as soon as `maxFailures` is exceeded (default: true).
    *
-   * Exiting from a reporter skips `globalTeardown` and web server shutdown, so
-   * the default keeps the run going and only suppresses further failure detail.
-   * To stop the run itself, use Playwright's own `maxFailures` config or `-x`.
+   * The run is stopped the way Ctrl-C stops it, so `globalTeardown`, web server
+   * shutdown and `onEnd` still run. When false, the run continues and only
+   * further failure detail is suppressed.
    */
   exitOnExceedingMaxFailures?: boolean;
   /** Interval in milliseconds to emit an XML progress update, or false to disable (default: 60000) */
