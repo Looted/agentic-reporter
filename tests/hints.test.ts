@@ -14,8 +14,8 @@ describe('classifyError', () => {
   });
 
   it('classifies network errors', () => {
-      const { type, hint } = classifyError('500 Internal Server Error');
-      expect(type).toBe('network');
+    const { type, hint } = classifyError('500 Internal Server Error');
+    expect(type).toBe('network');
   });
 
   it('classifies unknown errors', () => {
@@ -25,11 +25,13 @@ describe('classifyError', () => {
   });
 
   it('respects custom patterns', () => {
-    const customPatterns = [{
+    const customPatterns = [
+      {
         pattern: /random/i,
         hint: 'Custom hint',
-        type: 'custom' as any
-    }];
+        type: 'custom' as any,
+      },
+    ];
     const { type, hint } = classifyError('Something random happened', customPatterns);
     expect(type).toBe('custom');
     expect(hint).toBe('Custom hint');
@@ -85,5 +87,37 @@ describe('DEFAULT_HINT_PATTERNS', () => {
 
     expect(type).toBe(expectedType);
     expect(hint.trim().length).toBeGreaterThan(0);
+  });
+});
+
+describe('classification regressions', () => {
+  // Found by running the reporter against real Playwright output.
+  it('does not read a numeric mismatch as a server error', () => {
+    const message =
+      'Error: expect(received).toBe(expected) // Object.is equality\n\nExpected: 1501\nReceived: 1500';
+    expect(classifyError(message).type).toBe('assertion');
+  });
+
+  it('does not read a status code inside a longer number', () => {
+    expect(classifyError('failed at line 4013').type).toBe('unknown');
+    expect(classifyError('id 15000 missing').type).toBe('unknown');
+  });
+
+  it('classifies a failed web-first assertion as an assertion, not a timeout', () => {
+    const message =
+      "Error: expect(locator).toBeVisible() failed\n\nLocator: getByText('bye')\nExpected: visible\nTimeout: 1000ms";
+    const { type, hint } = classifyError(message);
+    expect(type).toBe('assertion');
+    expect(hint).not.toContain('increase timeout');
+  });
+
+  it.each([
+    ['expect(locator).toHaveText(expected) failed', 'assertion'],
+    ['Expected: "b"\nReceived: "a"', 'assertion'],
+    ['Error: read ECONNRESET', 'network'],
+    ['page.goto: net::ERR_CONNECTION_REFUSED', 'network'],
+    ['Request failed with status 503', 'network'],
+  ] as const)('classifies %j as %s', (message, expected) => {
+    expect(classifyError(message).type).toBe(expected);
   });
 });

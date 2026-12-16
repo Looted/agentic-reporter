@@ -5,6 +5,80 @@ Notable changes to `@looted/agentic-reporter`.
 This file starts at 0.7.0. Earlier versions were published without a changelog
 and without git tags, so there is no record of what went into them.
 
+## Unreleased
+
+Output for agents, revised against Playwright 1.66 and its built-in `failures`
+reporter. On a sample run the output is about 36% smaller than 0.7.0 and 18% smaller than `failures`,
+while also carrying the page snapshot. Every change below was checked against a
+real Playwright run, and CI now runs a smoke test on Playwright 1.40 and latest.
+
+### Changed (output format)
+
+- **Metadata is printed once.** `<project>`, `<test_id>` and `<full_title_path>`
+  child elements are gone (the attributes carry them), and the markdown no longer
+  repeats file, duration, project, test id, failure source or the details path.
+- **`file` is the path relative to the config directory** (`tests/a.spec.ts`),
+  not the basename. Attachment paths, stack frames, the details file and the
+  default reproduce command are relative too.
+- **The stack no longer repeats the error message**, which also stopped a long
+  call log from using up `maxStackFrames` before any frame. A frame for the spot
+  the code frame already shows is dropped.
+- **ANSI colour codes are stripped** from messages, stacks, code frames and logs.
+- **Flaky tests are a compact `<flaky_test>` block**, not a full `<failure>`
+  identical to one that needs fixing. The details file keeps the full block.
+- `<working_server>` moved from every failure to `server="…"` on `<suite_info>`.
+- Empty title segments are dropped (`a.spec.ts › test`, not ` ›  › a.spec.ts › test`).
+- An unnamed project is reported as unnamed, not as `chromium`, and the default
+  reproduce command leaves out `--project` for it. Project names with spaces are quoted.
+- The overflow notice is printed once, as `<overflow_warning>`, instead of also
+  as a plain `[AgenticReporter]` line.
+
+### Changed (behaviour)
+
+- **Stopping at `maxFailures` no longer skips teardown.** The reporter used to
+  call `process.exit(1)`, which skipped `globalTeardown`, web server shutdown
+  and pending detail-file writes. It now stops the run the way Ctrl-C does, by
+  emitting `SIGINT` to Playwright's runner, so all of those still run and the
+  summary is printed by `onEnd`. The run is reported as `failed`, a test cut off
+  mid-run counts as `notRun` rather than `failed`, and the exit code is non-zero
+  (Playwright's own: 130 on recent versions, 1 on older ones). The default is
+  unchanged. Outside Playwright's runner it still exits as before.
+- **Hint classification fixed.** Status-code patterns need word boundaries, so
+  `expect(1500).toBe(1501)` is no longer a "server error". Assertion patterns
+  are checked before the generic timeout one, so a failed `toBeVisible` no
+  longer says "increase timeout". `ECONNRESET`, `ETIMEDOUT`, `net::ERR_*` and
+  `socket hang up` are now network errors.
+- `cleanStack` drops frames before the first `at` line, and only filters Node's
+  own `internal/` frames, not user code in a folder of that name.
+
+### Added
+
+- **`onError`: errors outside any test** (a spec that fails to compile, a
+  failing `globalSetup`) are printed as `<global_error>` with location and code
+  frame. Previously such a run printed `failed="0"` and nothing else. The
+  summary gains `global_errors`, the manifest gains `globalErrors`.
+- **Every soft-assertion error**, from `result.errors`, under
+  `**Further errors (n):**`, each with its location and code frame.
+- **Code frame** (`TestError.snippet`) and the error's own location.
+- **Page snapshot**: the ARIA snapshot from Playwright's `error-context`
+  attachment is inlined, capped by the new `maxSnapshotChars` option (default
+  1500, 0 to omit). The details file keeps it whole.
+- **`<failed_step>`**: the failing step inside any `test.step`, with its locator
+  from `TestStep.subtitle` / `params` on Playwright 1.64+.
+- **`Caused by:`**: the `Error.cause` chain, three levels deep.
+- **`tags`** attribute from `test.tags`.
+- `stripAnsi` and `formatGlobalError` exports; an `e2e` script and CI job.
+
+### Removed
+
+- **Trace HTML snapshot extraction** (`extractHtmlSnapshot`, the
+  `-snapshot.html` files and `<snapshot_file>`). It looked for `resources/*.html`
+  in the trace zip, where Playwright does not store DOM snapshots, so it never
+  produced a file while still printing a path to one, and it unzipped every
+  trace twice. The `yauzl` dependency is gone with it. The ARIA snapshot above
+  replaces it.
+- `FailureContext.snapshotPath` and `FailureContext.workingServerUrl`.
+
 ## 0.7.0
 
 A correctness and manifest release. Two options that were documented but never

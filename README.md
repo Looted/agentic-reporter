@@ -6,8 +6,10 @@ A high-density, token-efficient Playwright reporter designed for autonomous AI c
 
 - **Zero-Latency**: Streams to stdout, no file I/O
 - **Token Efficiency**: "Silence on Success" - passing tests emit nothing
-- **High-Signal**: Captures stack traces, console logs, attachments
-- **Artifact-Aware**: Classifies traces, screenshots, videos, snapshots, and missing paths
+- **High-Signal**: Code frame at the failing line, every soft-assertion error, the failing step and its locator, the page's ARIA snapshot, console logs and attachments
+- **Nothing Lost**: Errors outside any test (a spec that does not compile, a failing `globalSetup`) are reported as `<global_error>` blocks
+- **Lean Output**: No ANSI colour codes, paths relative to the config, nothing printed twice; flaky tests get a one-line-ish `<flaky_test>` block
+- **Artifact-Aware**: Classifies traces, screenshots, videos and missing paths
 - **Run Manifests**: Writes `agentic-run-manifest.json` with pass/fail/flaky counts and test identities, for stale-artifact detection and CI flake trending
 - **Overflow Protection**: Truncates after N failures to prevent context exhaustion
 - **Extensible**: Custom hint patterns and output streams
@@ -35,7 +37,7 @@ export default defineConfig({
 
 | Option                       | Type           | Default | Description                                   |
 | ---------------------------- | -------------- | ------- | --------------------------------------------- |
-| `maxFailures`                | number/boolean | false   | Max failures before stopping execution        |
+| `maxFailures`                | number/boolean | false   | Failures printed in full before further details are suppressed |
 | `maxStackFrames`             | number         | 8       | Stack trace depth                             |
 | `maxLogLines`                | number         | 5       | Console log lines                             |
 | `maxLogChars`                | number         | 500     | Max log characters                            |
@@ -44,7 +46,8 @@ export default defineConfig({
 | `manifestPath`               | string         | -       | Custom run manifest path; see [Run Manifest](#run-manifest) |
 | `checkPreviousReports`       | boolean        | false   | Prompt to continue if previous failures exist |
 | `previousReportsPolicy`      | string         | prompt  | `prompt`, `warn`, `fail`, or `ignore`         |
-| `exitOnExceedingMaxFailures` | boolean        | true    | Abort when `maxFailures` is exceeded; when false the run continues with further failure details suppressed |
+| `exitOnExceedingMaxFailures` | boolean        | true    | Stop the run when `maxFailures` is exceeded, the way Ctrl-C does: teardown, web server shutdown and the final summary still run. When false the run continues with further failure details suppressed |
+| `maxSnapshotChars`           | number         | 1500    | Characters of the page's ARIA snapshot inlined per failure; 0 to omit. The details file keeps it whole |
 | `progressInterval`           | number/boolean | 60000   | Interval in ms to emit an XML progress update |
 | `outputStream`               | WritableStream | stdout  | Custom output stream                          |
 | `getReproduceCommand`        | function       | -       | Custom callback to generate reproduce command |
@@ -127,6 +130,7 @@ agenticReporter({ manifestPath: 'agentic-run-manifest.{project}.json' });
   "skipped": 0,
   "notRun": 0,
   "suppressed": 0,
+  "globalErrors": 0,
   "durationMs": 14520,
   "writtenAt": "2026-05-30T12:00:00.000Z"
 }
@@ -143,6 +147,7 @@ agenticReporter({ manifestPath: 'agentic-run-manifest.{project}.json' });
 | `flaky` / `flakyTests`     | Tests that failed and then passed on a retry. These are **not** also counted under `failed` / `failedTests`. |
 | `skipped`       | Tests Playwright reported as skipped, including `test.skip`, `test.fixme` and a skipped `describe` block. |
 | `notRun`        | Tests that produced no outcome. Zero on a completed run; non-zero while `status` is `"running"`, and when a run is cut short by `maxFailures` or a crash. |
+| `globalErrors`  | Errors reported outside any test (`onError`): a spec that failed to load, a failing `globalSetup`, a worker crash. Non-zero means some tests may never have been collected, so `totalTests` can be too low. |
 | `suppressed`    | Failures beyond the `maxFailures` ceiling, whose verbose detail XML was omitted. Their identities are still present in `failedTests`. |
 | `totalTests`    | Every test in the suite across all projects. |
 
@@ -167,29 +172,67 @@ instead.
 
 ## Output Format
 
-```xml
+Passing tests print nothing. A failure prints one `<failure>` block; metadata
+lives in the attributes, and the markdown carries only what helps fix it:
+
+````xml
 <test_run>
-  <suite_info total="45" workers="4" project="chromium" />
+  <suite_info total="45" workers="4" project="chromium" server="http://localhost:3000" />
 
-  <failure id="auth_login" type="timeout" file="auth.spec.ts" line="24">
-    <error_summary>TimeoutError: Timeout 5000ms exceeded.</error_summary>
+  <failure id="checkout_pay_1a2b3c4d" type="assertion" source="assertion" project="chromium" test_id="b927…" file="tests/checkout.spec.ts" line="24" duration="5120ms" retry="0" tags="@smoke">
+    <error_summary>Error: expect(locator).toBeVisible() failed
+
+Locator: getByRole('button', { name: 'Pay' })
+Expected: visible
+Error: element(s) not found</error_summary>
+    <failure_source phase="assertion">assertion failure</failure_source>
+    <failed_step>pay › Expect "toBeVisible"</failed_step>
     <context_markdown><![CDATA[
-**Test:** should login successfully
-**File:** `auth.spec.ts:24`
+**Test:** checkout.spec.ts › pay
+**Location:** `tests/checkout.spec.ts:31:49`
 
-**Error Stack:**
-\`\`\`text
-at tests/auth.spec.ts:24:20
-\`\`\`
+**Code:**
+```text
+  30 |   await test.step('pay', async () => {
+> 31 |     await expect(page.getByRole('button', { name: 'Pay' })).toBeVisible();
+     |                                                             ^
+```
 
-**Hint:** Selector missing/hidden? Check element visibility.
+**Page Snapshot (ARIA):**
+```yaml
+- heading "Checkout" [level=1]
+- button "Pay now"
+```
+
+**Hint:** Element visibility check failed. Check the locator, whether the element is rendered, and the page snapshot.
     ]]></context_markdown>
-    <reproduce_command>npx playwright test auth.spec.ts:24 --project=chromium</reproduce_command>
+    <reproduce_command>npx playwright test tests/checkout.spec.ts:24 --project=chromium</reproduce_command>
+    <details_file>test-results/checkout_pay_1a2b3c4d-details.xml</details_file>
   </failure>
 
-  <result_summary status="failed" passed="43" failed="2" skipped="0" duration="14520ms" />
+  <flaky_test id="cart_add_5e6f7a8b" type="network" source="runtime" project="chromium" test_id="b927…" file="tests/cart.spec.ts" line="12" duration="900ms" retry="0">
+    <error_summary>Error: read ECONNRESET</error_summary>
+    <failure_source phase="runtime">test runtime</failure_source>
+    <reproduce_command>npx playwright test tests/cart.spec.ts:12 --project=chromium</reproduce_command>
+  </flaky_test>
+
+  <result_summary status="failed" passed="43" failed="1" skipped="0" flaky="1" duration="14520ms" />
 </test_run>
-```
+````
+
+Further sections appear when they apply: `**Stack:**` (frames beyond the code
+frame), `**Caused by:**` (the `Error.cause` chain), `**Further errors (n):**`
+(every `expect.soft` failure after the first, each with its own code frame) and
+`**Console Logs**`. An error outside any test is printed as a `<global_error>`
+block, and the summary gains a `global_errors` count.
+
+### Compared with Playwright's `failures` reporter
+
+Playwright 1.65 added a built-in `failures` reporter. It is a good default for a
+human or an agent that reads plain text. This reporter adds: the page's ARIA
+snapshot inline, structured XML blocks a script can parse, the run manifest,
+failure-source classification and hints, a cap on detailed output, a progress
+heartbeat, and support for Playwright 1.40 to 1.64.
 
 ## License
 

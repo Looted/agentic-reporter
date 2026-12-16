@@ -5,8 +5,45 @@
 
 import type { ErrorType, HintPattern } from './types';
 
-/** Default hint patterns for common error types */
+/**
+ * Default hint patterns for common error types. The first match wins, so order
+ * matters:
+ *
+ * - Assertions come before timeouts. A failed web-first assertion such as
+ *   `toBeVisible` carries `Timeout: 5000ms` in its message, and telling the
+ *   agent to "increase timeout" for a missing element sends it the wrong way.
+ * - Status codes need word boundaries and come last. `/500/` alone matched
+ *   `expect(1500).toBe(1501)` and `line 4013`, labelling plain value mismatches
+ *   as server errors.
+ */
 export const DEFAULT_HINT_PATTERNS: HintPattern[] = [
+  // Assertion errors
+  {
+    pattern: /tobevisible|tobehidden|tobeattached/i,
+    hint: 'Element visibility check failed. Check the locator, whether the element is rendered, and the page snapshot.',
+    type: 'assertion',
+  },
+  {
+    pattern: /tohaveurl/i,
+    hint: 'URL assertion failed. Check routing, redirects, or if navigation completed.',
+    type: 'assertion',
+  },
+  {
+    pattern: /expect\(received\)\.(?:not\.)?to/i,
+    hint: 'Assertion mismatch. Check if data needs normalization (trim, lowercase, type coercion).',
+    type: 'assertion',
+  },
+  {
+    pattern: /expect\((?:locator|page|apiresponse)\)\./i,
+    hint: 'Web-first assertion failed. Compare the expected state with the page snapshot; the element may not exist or hold different content.',
+    type: 'assertion',
+  },
+  {
+    pattern: /expected[\s\S]*received/i,
+    hint: 'Value mismatch. Compare expected vs actual carefully - check for whitespace or encoding.',
+    type: 'assertion',
+  },
+
   // Timeout errors
   {
     pattern: /timeout/i,
@@ -24,47 +61,25 @@ export const DEFAULT_HINT_PATTERNS: HintPattern[] = [
     type: 'timeout',
   },
 
-  // Assertion errors
-  {
-    pattern: /expect\(received\)\.to/i,
-    hint: 'Assertion mismatch. Check if data needs normalization (trim, lowercase, type coercion).',
-    type: 'assertion',
-  },
-  {
-    pattern: /expected.*received/i,
-    hint: 'Value mismatch. Compare expected vs actual carefully - check for whitespace or encoding.',
-    type: 'assertion',
-  },
-  {
-    pattern: /tobevisible/i,
-    hint: 'Element visibility check failed. Check if element exists, is in viewport, or has display:none.',
-    type: 'assertion',
-  },
-  {
-    pattern: /tohaveurl/i,
-    hint: 'URL assertion failed. Check routing, redirects, or if navigation completed.',
-    type: 'assertion',
-  },
-
   // Network errors
   {
-    pattern: /500|502|503|504/,
+    pattern: /econnrefused|econnreset|enotfound|etimedout|net::err_|fetch.*failed|socket hang up/i,
+    hint: 'Network connection failed. Is the server running? Check URL and port.',
+    type: 'network',
+  },
+  {
+    pattern: /\b(?:500|502|503|504)\b/,
     hint: 'Server error. Check API logs, backend availability, or database connections.',
     type: 'network',
   },
   {
-    pattern: /401|403/,
+    pattern: /\b(?:401|403)\b/,
     hint: 'Authentication/Authorization error. Check credentials, tokens, or permissions.',
     type: 'network',
   },
   {
-    pattern: /404/,
+    pattern: /\b404\b/,
     hint: 'Resource not found. Verify the URL, route configuration, or if the resource exists.',
-    type: 'network',
-  },
-  {
-    pattern: /econnrefused|enotfound|fetch.*failed/i,
-    hint: 'Network connection failed. Is the server running? Check URL and port.',
     type: 'network',
   },
 

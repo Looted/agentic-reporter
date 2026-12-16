@@ -33,6 +33,7 @@ import type {
   TestCase,
   TestResult,
   TestStep,
+  TestError,
   FullResult,
 } from '@playwright/test/reporter';
 import * as path from 'path';
@@ -52,12 +53,13 @@ import {
   formatProgress,
   formatOverflowWarning,
   formatSummary,
+  formatGlobalError,
   cleanStack,
   sanitizeId,
   escapeXml,
+  stripAnsi,
 } from './formatter';
 import { getConsoleLogs, truncateLogs } from './logProcessor';
-import { extractHtmlSnapshot } from './traceParser';
 
 /** Default configuration values */
 const DEFAULTS: ResolvedOptions = {
@@ -71,6 +73,7 @@ const DEFAULTS: ResolvedOptions = {
   previousReportsPolicy: 'prompt',
   exitOnExceedingMaxFailures: true,
   progressInterval: 60000,
+  maxSnapshotChars: 1500,
   outputStream: process.stdout,
 };
 
@@ -143,6 +146,7 @@ function resolveOptions(options: AgenticReporterOptions = {}): ResolvedOptions {
     getReproduceCommand: options.getReproduceCommand,
     manifestPath: options.manifestPath,
     hintPatterns: options.hintPatterns,
+    maxSnapshotChars: options.maxSnapshotChars ?? DEFAULTS.maxSnapshotChars,
   };
 
   // Runtime validation
@@ -165,16 +169,17 @@ class AgenticReporter implements Reporter {
   private skippedCount = 0;
   private flakyCount = 0;
   private totalDuration = 0;
-  private projectNames = ['chromium'];
+  private projectNames = [''];
   private workingServerUrl?: string;
   private suppressedCount = 0;
-  private overflowReported = false;
+  private globalErrorCount = 0;
+  private stopRequested = false;
   private outputDir = 'test-results';
+  private rootDir = process.cwd();
   private readonly runId = `agentic-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   private readonly failedTestIds: string[] = [];
   private readonly flakyTestIds: string[] = [];
   private existingReports = new Set<string>();
-  private existingSnapshots = new Set<string>();
   private pendingFileOps: Promise<void>[] = [];
   private failedTestIdCounts = new Map<string, number>();
   private totalTestsCount = 0;
@@ -192,6 +197,10 @@ class AgenticReporter implements Reporter {
     const workers = config.workers;
     this.workers = workers;
     this.outputDir = this.resolveOutputDir(config);
+    // Paths are shown relative to where the config lives, which is where an
+    // agent runs `npx playwright test` from. `config.rootDir` is the test
+    // directory, which would make the paths in a reproduce command wrong.
+    this.rootDir = config.configFile ? path.dirname(config.configFile) : this.rootDir;
     this.scanExistingReports();
 
     // Extract base URL / webServer URL
@@ -211,7 +220,7 @@ class AgenticReporter implements Reporter {
     if (activeProjects.length > 0) {
       this.projectNames = activeProjects;
     } else if (config.projects.length > 0) {
-      this.projectNames = [config.projects[0].name || 'chromium'];
+      this.projectNames = [config.projects[0].name || ''];
     }
 
     // Check for previous failures if enabled
@@ -228,7 +237,9 @@ class AgenticReporter implements Reporter {
       this.writeRunManifest('running');
     }
 
-    this.write(formatHeader(this.totalTestsCount, workers, this.projectName));
+    this.write(
+      formatHeader(this.totalTestsCount, workers, this.projectName, this.workingServerUrl)
+    );
 
     if (this.options.progressInterval !== false && this.options.progressInterval > 0) {
       this.progressTimer = setInterval(() => {
@@ -239,6 +250,37 @@ class AgenticReporter implements Reporter {
         this.progressTimer.unref();
       }
     }
+  }
+
+  /**
+   * Stop the run once the failure ceiling is exceeded.
+   *
+   * This used to call `process.exit(1)`, which skipped `globalTeardown`, web
+   * server shutdown, Playwright's own cleanup and our pending detail-file
+   * writes. Playwright stops a run cleanly on Ctrl-C: it stops the workers, runs
+   * teardown and calls `onEnd`. Emitting `SIGINT` on the process takes that same
+   * path. It is an event rather than a real signal, so it behaves the same on
+   * Windows, where `process.kill(pid, 'SIGINT')` would terminate the process.
+   *
+   * Every Playwright version in the peer range listens for `SIGINT` in the
+   * runner (checked on 1.40 and 1.66). When nothing listens, the reporter is
+   * not running under Playwright's runner and there is no cleanup to take part
+   * in, so it falls back to finalizing and exiting.
+   */
+  private stopRun(): void {
+    if (this.stopRequested) return;
+    this.stopRequested = true;
+
+    if (process.listenerCount('SIGINT') > 0) {
+      process.emit('SIGINT', 'SIGINT');
+      return;
+    }
+
+    this.printFooter('failed');
+    if (this.options.enableDetailedReport) {
+      this.writeRunManifest('failed');
+    }
+    process.exit(1);
   }
 
   private emitProgress(): void {
@@ -309,9 +351,15 @@ class AgenticReporter implements Reporter {
         if (failedResult) {
           // Diagnostic output only: a flaky test recovered, so it is deliberately
           // not recorded in `failedTests`.
-          this.emitFailure(test, failedResult, failureId);
+          this.emitFailure(test, failedResult, failureId, 'flaky');
         }
       }
+      return;
+    }
+
+    // A test cut off by our own stop request did not fail: it never finished.
+    // Leaving it out of every bucket reports it as `notRun`, which is the truth.
+    if (this.stopRequested && result.status === 'interrupted') {
       return;
     }
 
@@ -335,30 +383,10 @@ class AgenticReporter implements Reporter {
     if (this.failureCount > this.options.maxFailures) {
       this.suppressedCount++;
 
-      // Announce it once, however many failures follow.
-      if (!this.overflowReported) {
-        this.overflowReported = true;
-        const outcome = this.options.exitOnExceedingMaxFailures
-          ? ' Exiting immediately to save tokens.'
-          : ' Suppressing further failure details to save tokens.';
-        // "exceeded", not "reached": the guard fires on the failure *after* the
-        // ceiling, so with maxFailures: 1 the first failure is still reported in
-        // full and this message appears alongside the second. Saying "reached"
-        // reads as though the first failure triggered it.
-        this.write(
-          `\n[AgenticReporter] Max failures (${this.options.maxFailures}) exceeded.${outcome}`
-        );
-      }
-
+      // The `<overflow_warning>` in the footer says what was suppressed; a
+      // separate plain-text notice here only repeated it.
       if (this.options.exitOnExceedingMaxFailures) {
-        // Clean exit
-        this.printFooter('failed');
-        // Finalize the manifest before leaving the process, otherwise it stays frozen
-        // at the `onBegin` snapshot with every counter at zero.
-        if (this.options.enableDetailedReport) {
-          this.writeRunManifest('failed');
-        }
-        process.exit(1);
+        this.stopRun();
       }
 
       // Keep running, but stop spending tokens on further detail blocks.
@@ -368,17 +396,48 @@ class AgenticReporter implements Reporter {
     this.emitFailure(test, result, failureId);
   }
 
+  /**
+   * Errors raised outside any test: a test file that fails to compile or import,
+   * a failing `globalSetup`, a worker that crashed between tests. Without this
+   * hook a broken spec produced `total="0" failed="0"` and nothing else.
+   *
+   * Playwright 1.62 added a second `workerInfo` argument; it is not needed here,
+   * and leaving it out keeps the signature valid for older versions.
+   */
+  onError(error: TestError): void {
+    this.globalErrorCount++;
+    this.write(
+      formatGlobalError({
+        message: stripAnsi(error.message ?? error.value ?? 'Unknown error')
+          .split(this.rootDir + path.sep)
+          .join(''),
+        location: this.formatLocation(error.location),
+        snippet: stripAnsi(error.snippet ?? '') || undefined,
+        stack:
+          this.framesOnly(
+            error.stack,
+            this.options.maxStackFrames,
+            error.snippet ? error.location : undefined
+          ) || undefined,
+      })
+    );
+  }
+
   onEnd(result: FullResult): Promise<void> | void {
     if (this.progressTimer) {
       clearInterval(this.progressTimer);
       this.progressTimer = undefined;
     }
 
+    // Stopping the run ourselves makes Playwright report it as interrupted. To a
+    // reader the run failed: the failure ceiling was exceeded.
+    const status = this.stopRequested && result.status === 'interrupted' ? 'failed' : result.status;
+
     const finalize = (): void => {
       if (this.options.enableDetailedReport) {
-        this.writeRunManifest(result.status);
+        this.writeRunManifest(status);
       }
-      this.printFooter(result.status);
+      this.printFooter(status);
     };
 
     if (this.pendingFileOps.length === 0) {
@@ -409,20 +468,36 @@ class AgenticReporter implements Reporter {
         this.failureCount,
         this.skippedCount,
         this.flakyCount,
-        this.totalDuration
+        this.totalDuration,
+        this.globalErrorCount
       )
     );
   }
 
   /** Emit a single failure block with full context */
-  private emitFailure(test: TestCase, result: TestResult, failureId: string): void {
-    const error = result.error;
-    const errorMessage = error?.message ?? 'Unknown error';
+  private emitFailure(
+    test: TestCase,
+    result: TestResult,
+    failureId: string,
+    outcome: 'failed' | 'flaky' = 'failed'
+  ): void {
+    const errors: TestError[] =
+      result.errors && result.errors.length > 0
+        ? result.errors
+        : result.error
+          ? [result.error]
+          : [];
+    const error = result.error ?? errors[0];
+    const errorMessage = stripAnsi(error?.message ?? error?.value ?? 'Unknown error');
     const { type: errorType, hint } = classifyError(errorMessage, this.options.hintPatterns);
     const projectName = this.getProjectName(test);
     const testId = this.getTestId(test, failureId);
-    const fullTitlePath = test.titlePath().join(' › ');
-    const failureSource = this.classifyFailureSource(result);
+    const fullTitlePath = test
+      .titlePath()
+      .filter((segment) => segment.trim())
+      .join(' › ');
+    const { source: failureSource, origin } = this.classifyFailureSource(result);
+    const relativeFile = this.relativePath(test.location.file);
     let detailsPath: string | undefined;
 
     // NOTE: identity bookkeeping lives in `onTestEnd`, not here. `emitFailure` is
@@ -436,63 +511,64 @@ class AgenticReporter implements Reporter {
           project: projectName,
           title: test.title,
         })
-      : `npx playwright test ${test.location.file}:${test.location.line} --project=${projectName}`;
+      : this.defaultReproduceCommand(relativeFile, test.location.line, projectName);
 
     const fullLogs = this.options.enableDetailedReport
       ? this.getConsoleLogs(result, Infinity, Infinity)
       : '';
 
-    let snapshotPath: string | undefined;
-    const traceAttachment = this.options.enableDetailedReport
-      ? result.attachments.find((a) => a.name === 'trace' && a.path?.endsWith('.zip'))
-      : undefined;
+    const errorKey = (e: TestError): string =>
+      `${e.message ?? e.value ?? ''}@${this.formatLocation(e.location) ?? ''}`;
+    const primaryKey = error ? errorKey(error) : '';
+    // `result.error` is normally `result.errors[0]`, but compare by content so a
+    // copy is not printed twice. Only the first match is dropped: two soft
+    // assertions failing identically in a loop are still two failures.
+    const primaryIndex = errors.findIndex((e) => errorKey(e) === primaryKey);
+    const additionalErrors = errors
+      .filter((_, index) => index !== primaryIndex)
+      .map((e) => this.describeError(e));
 
-    if (traceAttachment?.path) {
-      const snapshotFileName = `${failureId}-snapshot.html`;
-      const snapshotFilePath = path.join(this.outputDir, snapshotFileName);
-      snapshotPath = snapshotFilePath;
-      const tracePath = traceAttachment.path;
-      const extractOp = fs.promises
-        .mkdir(this.outputDir, { recursive: true })
-        .then(() => extractHtmlSnapshot(tracePath, snapshotFilePath))
-        .then(() => undefined)
-        .catch(() => undefined);
-
-      this.pendingFileOps.push(extractOp);
-    }
+    const pageSnapshot = this.readPageSnapshot(result);
+    const tags = (test as TestCase & { tags?: string[] }).tags;
 
     // Generate detailed report asynchronously
     //
-    // The two variants below differ in exactly three fields: `stack` and `logs`
-    // take different limits, and only the stdout copy can name the details file.
-    // Building the shared ones once keeps them from drifting again — the
-    // duplicate literal also meant `getAttachments()` ran twice per failure, and
-    // that walks the filesystem once per attachment.
-    const baseContext: Omit<FailureContext, 'stack' | 'logs' | 'detailsPath'> = {
+    // The two variants below differ in the stack and log limits, the snapshot
+    // limit, and only the stdout copy can name the details file. Building the
+    // shared fields once keeps them from drifting apart.
+    const baseContext: Omit<FailureContext, 'stack' | 'logs' | 'detailsPath' | 'pageSnapshot'> = {
       failureId,
       errorType,
+      outcome,
       projectName,
       testId,
       fullTitlePath,
       failureSource,
-      fileName: path.basename(test.location.file),
+      fileName: relativeFile,
       lineNumber: test.location.line,
       duration: result.duration,
       retry: result.retry,
       errorMessage,
+      errorLocation: this.formatLocation(error?.location),
+      snippet: stripAnsi(error?.snippet ?? '') || undefined,
+      cause: this.describeCause(error),
+      additionalErrors,
+      failedStep: origin ? this.describeStep(origin) : undefined,
+      tags: tags && tags.length > 0 ? tags : undefined,
       attachments: this.options.includeAttachments ? this.getAttachments(result) : '',
       hint,
       title: test.title,
       reproduceCommand,
-      snapshotPath,
-      workingServerUrl: this.workingServerUrl,
     };
 
     if (this.options.enableDetailedReport) {
       const fullContext: FailureContext = {
         ...baseContext,
-        stack: cleanStack(error?.stack ?? '', 1000), // High limit for detailed report
+        // The details file is the full record, so it always uses the full block.
+        outcome: 'failed',
+        stack: this.framesOnly(error?.stack, 1000), // High limit for detailed report
         logs: fullLogs,
+        pageSnapshot,
       };
 
       const fileContent = formatFailure(fullContext, {
@@ -502,7 +578,7 @@ class AgenticReporter implements Reporter {
 
       const fileName = `${failureId}-details.xml`;
       const fullPath = path.join(this.outputDir, fileName);
-      detailsPath = fullPath;
+      detailsPath = this.relativePath(fullPath);
 
       const writeOp = fs.promises
         .mkdir(this.outputDir, { recursive: true })
@@ -520,14 +596,161 @@ class AgenticReporter implements Reporter {
     // Emit standard output synchronously to maintain correct ordering
     const context: FailureContext = {
       ...baseContext,
-      stack: cleanStack(error?.stack ?? '', this.options.maxStackFrames),
+      stack: this.framesOnly(
+        error?.stack,
+        this.options.maxStackFrames,
+        error?.snippet ? error.location : undefined
+      ),
       logs: this.options.enableDetailedReport
         ? truncateLogs(fullLogs, this.options.maxLogLines, this.options.maxLogChars)
         : this.getConsoleLogs(result, this.options.maxLogLines, this.options.maxLogChars),
+      pageSnapshot: this.truncateSnapshot(pageSnapshot),
       detailsPath,
     };
 
     this.write(formatFailure(context, this.options));
+  }
+
+  /**
+   * Stack frames only. `error.stack` repeats the message the block already
+   * carries, and a stack with no frames at all (a thrown string, a syntax
+   * error) is nothing but that message.
+   */
+  private framesOnly(
+    stack: string | undefined,
+    maxFrames: number,
+    shownLocation?: TestError['location']
+  ): string {
+    if (!stack || !/^\s*at\s/m.test(stack)) return '';
+    let frames = cleanStack(stack, maxFrames + (shownLocation ? 1 : 0));
+
+    // The code frame already points at the error location, so a frame for that
+    // same spot only repeats it.
+    if (shownLocation) {
+      const at = `${shownLocation.file}:${shownLocation.line}:${shownLocation.column}`;
+      frames = frames
+        .split('\n')
+        .filter((line) => !line.trimEnd().replace(/\)$/, '').endsWith(at))
+        .slice(0, maxFrames)
+        .join('\n');
+    }
+
+    // Same prefix as every other path in the block: drop it.
+    return frames.split(this.rootDir + path.sep).join('');
+  }
+
+  /** `file:line:column`, relative to the root directory. */
+  private formatLocation(location: TestError['location']): string | undefined {
+    if (!location) return undefined;
+    return `${this.relativePath(location.file)}:${location.line}:${location.column}`;
+  }
+
+  /**
+   * A path relative to the config's rootDir when it lies inside it. Absolute
+   * paths repeat the same prefix in every attachment and command.
+   */
+  private relativePath(filePath: string): string {
+    const relative = path.relative(this.rootDir, filePath);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return filePath;
+    return relative;
+  }
+
+  private defaultReproduceCommand(file: string, line: number, project: string): string {
+    const projectArg = project
+      ? ` --project=${/[\s"'$`\\]/.test(project) ? JSON.stringify(project) : project}`
+      : '';
+    return `npx playwright test ${file}:${line}${projectArg}`;
+  }
+
+  /**
+   * One further error (e.g. a later `expect.soft`): location, message and code
+   * frame, as Playwright's own `failures` reporter shows each soft assertion.
+   * The message is capped so a long call log cannot crowd out the rest.
+   */
+  private describeError(error: TestError): string {
+    const parts: string[] = [];
+    const location = this.formatLocation(error.location);
+    if (location) parts.push(location);
+    parts.push(this.capText(stripAnsi(error.message ?? error.value ?? 'Unknown error'), 1000));
+    const snippet = stripAnsi(error.snippet ?? '');
+    if (snippet) parts.push('', snippet);
+    return parts.join('\n');
+  }
+
+  /** The `TestError.cause` chain, at most three levels deep. */
+  private describeCause(error: TestError | undefined): string | undefined {
+    const lines: string[] = [];
+    let cause = error?.cause;
+    while (cause && lines.length < 3) {
+      lines.push(this.capText(stripAnsi(cause.message ?? cause.value ?? 'Unknown error'), 500));
+      cause = cause.cause;
+    }
+    return lines.length > 0 ? lines.join('\n') : undefined;
+  }
+
+  private capText(text: string, maxChars: number): string {
+    return text.length > maxChars ? `${text.slice(0, maxChars)}[...truncated]` : text;
+  }
+
+  /**
+   * Where the failing step sits, e.g. `submit form › Click getByRole('button')`.
+   *
+   * Playwright 1.64 added `subtitle` (the target locator or URL) and `params`;
+   * on older versions the title alone carries the API call. A bare `expect` step
+   * only restates the error message, so it is left out unless a `test.step`
+   * wraps it.
+   */
+  private describeStep(step: TestStep): string | undefined {
+    const parents: string[] = [];
+    for (let parent = step.parent; parent; parent = parent.parent) {
+      const title = (parent.title ?? '').trim();
+      if (parent.category === 'test.step' && title) parents.unshift(title);
+    }
+    if (step.category === 'expect' && parents.length === 0) return undefined;
+
+    const extended = step as TestStep & { subtitle?: string; params?: Record<string, unknown> };
+    const locator = extended.params?.locator;
+    const subtitle = extended.subtitle ?? (typeof locator === 'string' ? locator : undefined);
+    const title = (step.title ?? '').trim();
+    parents.push(subtitle ? `${title} ${subtitle}` : title);
+    return parents.filter(Boolean).join(' › ') || undefined;
+  }
+
+  /**
+   * The page's ARIA snapshot from Playwright's `error-context` attachment.
+   *
+   * Playwright writes `error-context.md` on failure; its `yaml` block is the
+   * accessibility tree of the page when the test failed, which is far cheaper
+   * than HTML and is what an agent needs to fix a locator. Older versions put
+   * the content in the attachment body, newer ones in a file.
+   */
+  private readPageSnapshot(result: TestResult): string | undefined {
+    const attachment = (result.attachments ?? []).find((a) => a.name === 'error-context');
+    if (!attachment) return undefined;
+
+    let content: string;
+    try {
+      if (attachment.body) {
+        content = attachment.body.toString('utf-8');
+      } else if (attachment.path) {
+        content = fs.readFileSync(attachment.path, 'utf-8');
+      } else {
+        return undefined;
+      }
+    } catch {
+      return undefined;
+    }
+
+    const match = /```yaml\r?\n([\s\S]*?)\r?\n```/.exec(String(content));
+    const snapshot = match?.[1]?.trim();
+    return snapshot || undefined;
+  }
+
+  private truncateSnapshot(snapshot: string | undefined): string | undefined {
+    const max = this.options.maxSnapshotChars;
+    if (!snapshot || max <= 0) return undefined;
+    if (snapshot.length <= max) return snapshot;
+    return `${snapshot.slice(0, max)}\n# [...truncated, full snapshot in the details file]`;
   }
 
   /** Extract console logs from test result */
@@ -547,7 +770,9 @@ class AgenticReporter implements Reporter {
         const name = attachment.name || 'attachment';
         const type = this.classifyAttachment(name, attachment.path);
         const exists = fs.existsSync(attachment.path) ? 'exists' : 'missing';
-        lines.push(`- ${name} (${type}, ${exists}): \`${attachment.path}\``);
+        // `trace (trace, …)` says the same word twice.
+        const label = type === name ? exists : `${type}, ${exists}`;
+        lines.push(`- ${name} (${label}): \`${this.relativePath(attachment.path)}\``);
       }
     }
     return lines.join('\n');
@@ -585,14 +810,17 @@ class AgenticReporter implements Reporter {
    * failing step up to the root — so the deepest step carrying *this* error is
    * the origin, and its category names the phase.
    */
-  private classifyFailureSource(result: TestResult): FailureSource {
+  private classifyFailureSource(result: TestResult): {
+    source: FailureSource;
+    origin?: TestStep;
+  } {
     const steps = result.steps;
 
     if (!steps || steps.length === 0) {
       // Nothing ran far enough to record a step: an import error, or a failure
       // before the test body started. Guessing from the message is what got us
       // here; saying so is better.
-      return { phase: 'unknown', summary: PHASE_SUMMARIES.unknown };
+      return { source: { phase: 'unknown', summary: PHASE_SUMMARIES.unknown } };
     }
 
     const error = result.error;
@@ -605,7 +833,7 @@ class AgenticReporter implements Reporter {
     if (!origin) {
       // Steps were recorded but none carries this error. The test body threw
       // outside any step, or the run timed out mid-step. Both are runtime.
-      return { phase: 'runtime', summary: PHASE_SUMMARIES.runtime };
+      return { source: { phase: 'runtime', summary: PHASE_SUMMARIES.runtime } };
     }
 
     // `hasOwn` rather than a plain index: `category` comes from outside this
@@ -623,10 +851,10 @@ class AgenticReporter implements Reporter {
     // padding into the XML.
     const title = (origin.title ?? '').trim();
     if (phase === 'setup' && title) {
-      return { phase, summary: title };
+      return { source: { phase, summary: title }, origin };
     }
 
-    return { phase, summary: PHASE_SUMMARIES[phase] };
+    return { source: { phase, summary: PHASE_SUMMARIES[phase] }, origin };
   }
 
   /**
@@ -712,6 +940,7 @@ class AgenticReporter implements Reporter {
       skipped: this.skippedCount,
       notRun: this.notRunCount,
       suppressed: this.suppressedCount,
+      globalErrors: this.globalErrorCount,
       durationMs: this.totalDuration,
       writtenAt: new Date().toISOString(),
     };
@@ -745,8 +974,6 @@ class AgenticReporter implements Reporter {
       for (const file of files) {
         if (file.endsWith('-details.xml')) {
           this.existingReports.add(file);
-        } else if (file.endsWith('-snapshot.html')) {
-          this.existingSnapshots.add(file);
         }
       }
     } catch {
@@ -878,22 +1105,14 @@ ${failureList}
     if (!this.options.enableDetailedReport) return;
 
     const detailsFileName = `${failureId}-details.xml`;
-    const snapshotFileName = `${failureId}-snapshot.html`;
 
-    // Only unlink files we know exist. `scanExistingReports` seeds both sets at
-    // onBegin and successful writes add to them, so without this guard a green
-    // run queues two failing syscalls for every single passing test.
+    // Only unlink files we know exist. `scanExistingReports` seeds the set at
+    // onBegin and successful writes add to it, so without this guard a green
+    // run queues a failing syscall for every single passing test.
     if (this.existingReports.has(detailsFileName)) {
       this.existingReports.delete(detailsFileName);
       this.pendingFileOps.push(
         fs.promises.unlink(path.join(this.outputDir, detailsFileName)).catch(() => {})
-      );
-    }
-
-    if (this.existingSnapshots.has(snapshotFileName)) {
-      this.existingSnapshots.delete(snapshotFileName);
-      this.pendingFileOps.push(
-        fs.promises.unlink(path.join(this.outputDir, snapshotFileName)).catch(() => {})
       );
     }
   }

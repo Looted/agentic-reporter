@@ -38,3 +38,43 @@ jobs:
 
       - name: Build
         run: pnpm run build
+
+  e2e:
+    # Runs the built reporter under a real Playwright, at the oldest version the
+    # peer range allows and at the newest. The unit tests mock Playwright's
+    # objects; this is what catches a field that is missing or shaped
+    # differently on one end of the range.
+    name: e2e (Playwright ${{ matrix.playwright }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        playwright: ['1.40.0', 'latest']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm run build
+
+      - name: Install Playwright ${{ matrix.playwright }}
+        # Into e2e/ only, so the repo's own lockfile is untouched. No browsers:
+        # the smoke specs do not open a page.
+        run: |
+          echo '{"private":true}' > e2e/package.json
+          npm install --prefix e2e --no-save --no-package-lock @playwright/test@${{ matrix.playwright }}
+
+      - name: Smoke test
+        run: node e2e/run.mjs
