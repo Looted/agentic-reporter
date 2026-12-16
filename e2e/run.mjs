@@ -56,11 +56,21 @@ check('maxFailures: run reported as failed', stopped.output.includes('<result_su
 check('maxFailures: overflow announced', stopped.output.includes('<overflow_warning suppressed="1">'));
 check('maxFailures: non-zero exit', stopped.status !== 0);
 
+// Two projects, two retries: an identical failure in the second project is a
+// one-line reference, and each block says whether its retries agreed.
+const multi = run('multi', { E2E_PROJECTS: 'alpha,beta', E2E_RETRIES: '2' }).output;
+check('repeat across projects is one line', /<repeated_failure [^>]*project="beta"[^>]*same_as="[^"]+"/.test(multi));
+check('only one full block per distinct failure', (multi.match(/<failure /g) ?? []).length === 2);
+check('consistent retries noted', multi.includes('Failed all 3 attempts with the same error'));
+check('inconsistent retries noted', multi.includes('3 different errors') && multi.includes('- Error: attempt 0 failed'));
+check('attempts attribute', multi.includes('attempts="3"'));
+
 console.log(`Playwright ${version}: ${failures.length === 0 ? 'ok' : 'FAILED'}`);
 if (failures.length > 0) {
   console.log(out);
   console.log(broken);
   console.log(stopped.output);
+  console.log(multi);
   for (const f of failures) console.error(`  ✗ ${f}`);
   process.exit(1);
 }

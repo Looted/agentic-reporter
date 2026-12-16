@@ -45,6 +45,8 @@ import type {
   FailureContext,
   FailurePhase,
   FailureSource,
+  ManifestFailure,
+  ErrorType,
 } from './types';
 import { classifyError } from './hints';
 import {
@@ -58,6 +60,8 @@ import {
   sanitizeId,
   escapeXml,
   stripAnsi,
+  truncateCallLog,
+  formatRepeatedFailure,
 } from './formatter';
 import { getConsoleLogs, truncateLogs } from './logProcessor';
 
@@ -74,6 +78,7 @@ const DEFAULTS: ResolvedOptions = {
   exitOnExceedingMaxFailures: true,
   progressInterval: 60000,
   maxSnapshotChars: 1500,
+  maxCallLogLines: 6,
   outputStream: process.stdout,
 };
 
@@ -147,6 +152,7 @@ function resolveOptions(options: AgenticReporterOptions = {}): ResolvedOptions {
     manifestPath: options.manifestPath,
     hintPatterns: options.hintPatterns,
     maxSnapshotChars: options.maxSnapshotChars ?? DEFAULTS.maxSnapshotChars,
+    maxCallLogLines: options.maxCallLogLines ?? DEFAULTS.maxCallLogLines,
   };
 
   // Runtime validation
@@ -160,6 +166,23 @@ function resolveOptions(options: AgenticReporterOptions = {}): ResolvedOptions {
   }
 
   return resolved;
+}
+
+/** What `analyze` works out about one failed attempt. */
+interface FailureAnalysis {
+  errors: TestError[];
+  error?: TestError;
+  errorMessage: string;
+  errorType: ErrorType;
+  hint: string;
+  failureSource: FailureSource;
+  origin?: TestStep;
+  projectName: string;
+  relativeFile: string;
+  errorLocation?: string;
+  attempts: TestResult[];
+  /** Set when the block was printed as a repeat of another project's failure. */
+  sameAs?: string;
 }
 
 class AgenticReporter implements Reporter {
@@ -179,6 +202,9 @@ class AgenticReporter implements Reporter {
   private readonly runId = `agentic-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   private readonly failedTestIds: string[] = [];
   private readonly flakyTestIds: string[] = [];
+  private readonly manifestFailures: ManifestFailure[] = [];
+  /** First failure printed for each test + error, so a repeat in another project is not. */
+  private readonly printedFailures = new Map<string, string>();
   private existingReports = new Set<string>();
   private pendingFileOps: Promise<void>[] = [];
   private failedTestIdCounts = new Map<string, number>();
@@ -337,6 +363,10 @@ class AgenticReporter implements Reporter {
           if (recordedIndex !== -1) {
             this.failedTestIds.splice(recordedIndex, 1);
           }
+          const entryIndex = this.manifestFailures.findIndex((f) => f.testId === testId);
+          if (entryIndex !== -1) {
+            this.manifestFailures.splice(entryIndex, 1);
+          }
         }
         this.flakyTestIds.push(testId);
 
@@ -351,7 +381,13 @@ class AgenticReporter implements Reporter {
         if (failedResult) {
           // Diagnostic output only: a flaky test recovered, so it is deliberately
           // not recorded in `failedTests`.
-          this.emitFailure(test, failedResult, failureId, 'flaky');
+          this.emitFailure(
+            test,
+            failedResult,
+            failureId,
+            this.analyze(test, failedResult),
+            'flaky'
+          );
         }
       }
       return;
@@ -378,6 +414,9 @@ class AgenticReporter implements Reporter {
     // Record the identity before the overflow guard: the test did fail, only its
     // verbose detail block is suppressed.
     this.failedTestIds.push(testId);
+    const analysis = this.analyze(test, result);
+    const entry = this.toManifestFailure(test, testId, analysis);
+    this.manifestFailures.push(entry);
 
     // Overflow Guard: stop emitting details if too many failures
     if (this.failureCount > this.options.maxFailures) {
@@ -393,7 +432,8 @@ class AgenticReporter implements Reporter {
       return;
     }
 
-    this.emitFailure(test, result, failureId);
+    entry.detailsPath = this.emitFailure(test, result, failureId, analysis);
+    entry.sameAs = analysis.sameAs;
   }
 
   /**
@@ -474,13 +514,11 @@ class AgenticReporter implements Reporter {
     );
   }
 
-  /** Emit a single failure block with full context */
-  private emitFailure(
-    test: TestCase,
-    result: TestResult,
-    failureId: string,
-    outcome: 'failed' | 'flaky' = 'failed'
-  ): void {
+  /**
+   * Everything about a failed attempt that both the stdout block and the
+   * manifest need, worked out once.
+   */
+  private analyze(test: TestCase, result: TestResult): FailureAnalysis {
     const errors: TestError[] =
       result.errors && result.errors.length > 0
         ? result.errors
@@ -490,14 +528,107 @@ class AgenticReporter implements Reporter {
     const error = result.error ?? errors[0];
     const errorMessage = stripAnsi(error?.message ?? error?.value ?? 'Unknown error');
     const { type: errorType, hint } = classifyError(errorMessage, this.options.hintPatterns);
-    const projectName = this.getProjectName(test);
-    const testId = this.getTestId(test, failureId);
-    const fullTitlePath = test
-      .titlePath()
-      .filter((segment) => segment.trim())
-      .join(' › ');
     const { source: failureSource, origin } = this.classifyFailureSource(result);
-    const relativeFile = this.relativePath(test.location.file);
+    return {
+      errors,
+      error,
+      errorMessage,
+      errorType,
+      hint,
+      failureSource,
+      origin,
+      projectName: this.getProjectName(test),
+      relativeFile: this.relativePath(test.location.file),
+      errorLocation: this.formatLocation(error?.location),
+      attempts: this.failedAttempts(test, result),
+    };
+  }
+
+  /**
+   * Every failed attempt of the test up to and including `result`. Playwright
+   * appends each attempt to `test.results` before reporting it.
+   */
+  private failedAttempts(test: TestCase, result: TestResult): TestResult[] {
+    const all = (test.results ?? []).filter((r) => r.retry <= result.retry);
+    if (!all.includes(result)) all.push(result);
+    return all.filter((r) => r.status !== 'passed' && r.status !== 'skipped');
+  }
+
+  /**
+   * Whether the retries failed the same way. The same error every time points
+   * to a real bug; different errors point to flakiness or order dependence.
+   */
+  private describeAttempts(
+    attempts: TestResult[],
+    outcome: 'failed' | 'flaky'
+  ): string | undefined {
+    if (outcome === 'flaky' || attempts.length < 2) return undefined;
+    const messages = attempts.map((r) =>
+      stripAnsi(r.error?.message ?? r.error?.value ?? 'Unknown error')
+    );
+    const distinct = [...new Set(messages)];
+    if (distinct.length === 1) {
+      return `Failed all ${attempts.length} attempts with the same error, so this is likely a real bug rather than a flake.`;
+    }
+
+    const final = messages[messages.length - 1];
+    const earlier = distinct
+      .filter((m) => m !== final)
+      .slice(0, 3)
+      .map((m) => `- ${this.capText(m.split('\n')[0], 200)}`);
+    return [
+      `Failed ${attempts.length} attempts with ${distinct.length} different errors, which points to flakiness or order dependence. Earlier errors:`,
+      ...earlier,
+    ].join('\n');
+  }
+
+  /** The manifest's record of one failure, kept to what a script needs. */
+  private toManifestFailure(
+    test: TestCase,
+    testId: string,
+    analysis: FailureAnalysis
+  ): ManifestFailure {
+    return {
+      testId,
+      title: this.titlePath(test, analysis.projectName),
+      project: analysis.projectName,
+      file: analysis.relativeFile,
+      line: test.location.line,
+      location: analysis.errorLocation,
+      errorType: analysis.errorType,
+      phase: analysis.failureSource.phase,
+      message: this.capText(
+        truncateCallLog(analysis.errorMessage, this.options.maxCallLogLines),
+        500
+      ),
+      attempts: Math.max(1, analysis.attempts.length),
+    };
+  }
+
+  /**
+   * Emit a single failure block with full context. Returns the details file
+   * path, when one is written.
+   */
+  private emitFailure(
+    test: TestCase,
+    result: TestResult,
+    failureId: string,
+    analysis: FailureAnalysis,
+    outcome: 'failed' | 'flaky' = 'failed'
+  ): string | undefined {
+    const {
+      errors,
+      error,
+      errorMessage,
+      errorType,
+      hint,
+      failureSource,
+      origin,
+      projectName,
+      relativeFile,
+    } = analysis;
+    const testId = this.getTestId(test, failureId);
+    const fullTitlePath = this.titlePath(test, projectName);
     let detailsPath: string | undefined;
 
     // NOTE: identity bookkeeping lives in `onTestEnd`, not here. `emitFailure` is
@@ -524,19 +655,29 @@ class AgenticReporter implements Reporter {
     // copy is not printed twice. Only the first match is dropped: two soft
     // assertions failing identically in a loop are still two failures.
     const primaryIndex = errors.findIndex((e) => errorKey(e) === primaryKey);
-    const additionalErrors = errors
-      .filter((_, index) => index !== primaryIndex)
-      .map((e) => this.describeError(e));
+    const furtherErrors = errors.filter((_, index) => index !== primaryIndex);
 
     const pageSnapshot = this.readPageSnapshot(result);
+    const stdoutSnapshot = this.truncateSnapshot(pageSnapshot);
     const tags = (test as TestCase & { tags?: string[] }).tags;
+    const attachments = this.options.includeAttachments ? this.getAttachments(result) : [];
+    // With the snapshot inline, the `error-context` file adds nothing the block
+    // does not already show.
+    const listAttachments = (snapshotShown: boolean): string =>
+      attachments
+        .filter((a) => !(snapshotShown && a.name === 'error-context'))
+        .map((a) => a.line)
+        .join('\n');
 
     // Generate detailed report asynchronously
     //
     // The two variants below differ in the stack and log limits, the snapshot
     // limit, and only the stdout copy can name the details file. Building the
     // shared fields once keeps them from drifting apart.
-    const baseContext: Omit<FailureContext, 'stack' | 'logs' | 'detailsPath' | 'pageSnapshot'> = {
+    const baseContext: Omit<
+      FailureContext,
+      'stack' | 'logs' | 'detailsPath' | 'pageSnapshot' | 'attachments' | 'additionalErrors'
+    > = {
       failureId,
       errorType,
       outcome,
@@ -552,10 +693,10 @@ class AgenticReporter implements Reporter {
       errorLocation: this.formatLocation(error?.location),
       snippet: stripAnsi(error?.snippet ?? '') || undefined,
       cause: this.describeCause(error),
-      additionalErrors,
       failedStep: origin ? this.describeStep(origin) : undefined,
       tags: tags && tags.length > 0 ? tags : undefined,
-      attachments: this.options.includeAttachments ? this.getAttachments(result) : '',
+      attempts: analysis.attempts.length,
+      attemptsSummary: this.describeAttempts(analysis.attempts, outcome),
       hint,
       title: test.title,
       reproduceCommand,
@@ -569,6 +710,8 @@ class AgenticReporter implements Reporter {
         stack: this.framesOnly(error?.stack, 1000), // High limit for detailed report
         logs: fullLogs,
         pageSnapshot,
+        attachments: listAttachments(Boolean(pageSnapshot)),
+        additionalErrors: furtherErrors.map((e) => this.describeError(e, Infinity)),
       };
 
       const fileContent = formatFailure(fullContext, {
@@ -593,9 +736,30 @@ class AgenticReporter implements Reporter {
       this.pendingFileOps.push(writeOp);
     }
 
+    // A failure identical to one already printed for another project (same
+    // test, same error) gets a one-line reference instead of the whole block.
+    const repeatKey = `${relativeFile}:${test.location.line}:${test.title}|${analysis.errorLocation ?? ''}|${errorMessage}`;
+    const firstId = outcome === 'failed' ? this.printedFailures.get(repeatKey) : undefined;
+    if (firstId) {
+      analysis.sameAs = firstId;
+      this.write(
+        formatRepeatedFailure(
+          { ...baseContext, stack: '', logs: '', attachments: '', detailsPath },
+          firstId
+        )
+      );
+      return detailsPath;
+    }
+    if (outcome === 'failed') this.printedFailures.set(repeatKey, failureId);
+
     // Emit standard output synchronously to maintain correct ordering
     const context: FailureContext = {
       ...baseContext,
+      errorMessage: truncateCallLog(errorMessage, this.options.maxCallLogLines),
+      attachments: listAttachments(Boolean(stdoutSnapshot)),
+      additionalErrors: furtherErrors.map((e) =>
+        this.describeError(e, this.options.maxCallLogLines)
+      ),
       stack: this.framesOnly(
         error?.stack,
         this.options.maxStackFrames,
@@ -604,11 +768,24 @@ class AgenticReporter implements Reporter {
       logs: this.options.enableDetailedReport
         ? truncateLogs(fullLogs, this.options.maxLogLines, this.options.maxLogChars)
         : this.getConsoleLogs(result, this.options.maxLogLines, this.options.maxLogChars),
-      pageSnapshot: this.truncateSnapshot(pageSnapshot),
+      pageSnapshot: stdoutSnapshot,
       detailsPath,
     };
 
     this.write(formatFailure(context, this.options));
+    return detailsPath;
+  }
+
+  /**
+   * The title path without its empty root segment and without the project
+   * name, which the `project` attribute already carries. Playwright's title
+   * path is `['', project, file, ...describes, title]`.
+   */
+  private titlePath(test: TestCase, projectName: string): string {
+    return test
+      .titlePath()
+      .filter((segment, index) => segment.trim() && !(index === 1 && segment === projectName))
+      .join(' › ');
   }
 
   /**
@@ -667,11 +844,15 @@ class AgenticReporter implements Reporter {
    * frame, as Playwright's own `failures` reporter shows each soft assertion.
    * The message is capped so a long call log cannot crowd out the rest.
    */
-  private describeError(error: TestError): string {
+  private describeError(error: TestError, maxCallLogLines: number): string {
     const parts: string[] = [];
     const location = this.formatLocation(error.location);
     if (location) parts.push(location);
-    parts.push(this.capText(stripAnsi(error.message ?? error.value ?? 'Unknown error'), 1000));
+    const message = truncateCallLog(
+      stripAnsi(error.message ?? error.value ?? 'Unknown error'),
+      maxCallLogLines
+    );
+    parts.push(maxCallLogLines === Infinity ? message : this.capText(message, 1000));
     const snippet = stripAnsi(error.snippet ?? '');
     if (snippet) parts.push('', snippet);
     return parts.join('\n');
@@ -759,12 +940,12 @@ class AgenticReporter implements Reporter {
   }
 
   /** Get attachment paths (traces, screenshots) */
-  private getAttachments(result: TestResult): string {
+  private getAttachments(result: TestResult): Array<{ name: string; line: string }> {
     if (!result.attachments || result.attachments.length === 0) {
-      return '';
+      return [];
     }
 
-    const lines: string[] = [];
+    const lines: Array<{ name: string; line: string }> = [];
     for (const attachment of result.attachments) {
       if (attachment.path) {
         const name = attachment.name || 'attachment';
@@ -772,10 +953,13 @@ class AgenticReporter implements Reporter {
         const exists = fs.existsSync(attachment.path) ? 'exists' : 'missing';
         // `trace (trace, …)` says the same word twice.
         const label = type === name ? exists : `${type}, ${exists}`;
-        lines.push(`- ${name} (${label}): \`${this.relativePath(attachment.path)}\``);
+        lines.push({
+          name,
+          line: `- ${name} (${label}): \`${this.relativePath(attachment.path)}\``,
+        });
       }
     }
-    return lines.join('\n');
+    return lines;
   }
 
   private classifyAttachment(name: string, attachmentPath: string): string {
@@ -935,6 +1119,7 @@ class AgenticReporter implements Reporter {
       passed: this.passedCount,
       failed: this.failureCount,
       failedTests: this.failedTestIds,
+      failures: this.manifestFailures,
       flaky: this.flakyCount,
       flakyTests: this.flakyTestIds,
       skipped: this.skippedCount,

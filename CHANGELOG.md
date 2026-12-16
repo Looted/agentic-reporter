@@ -5,12 +5,40 @@ Notable changes to `@looted/agentic-reporter`.
 This file starts at 0.7.0. Earlier versions were published without a changelog
 and without git tags, so there is no record of what went into them.
 
-## Unreleased
+## 0.8.0
 
 Output for agents, revised against Playwright 1.66 and its built-in `failures`
 reporter. On a sample run the output is about 36% smaller than 0.7.0 and 18% smaller than `failures`,
 while also carrying the page snapshot. Every change below was checked against a
 real Playwright run, and CI now runs a smoke test on Playwright 1.40 and latest.
+
+### Added (multi-project runs, retries and the manifest)
+
+- **Repeated failures across projects are one line.** When a test fails with
+  the same error in another project, the second block is a self-closing
+  `<repeated_failure … same_as="<first failure id>" />` instead of the whole
+  block again. Its details file is still written.
+- **Retries say whether they agreed.** A failure that took more than one
+  attempt carries `attempts="n"`, and a `**Retries:**` line says whether every
+  attempt failed the same way (likely a real bug) or differently (likely
+  flaky), listing up to three earlier errors.
+- **Long call logs are shortened** on stdout: the first two and the last lines
+  of a Playwright "Call log:" are kept, with a count of what was dropped. New
+  option `maxCallLogLines` (default 6). The details file keeps it whole.
+- **The manifest lists failures.** A new `failures` array gives each failure's
+  test id, title, project, file, line, error location, error type, phase,
+  message (shortened, capped at 500 characters), attempts, details path and,
+  for a repeat, `sameAs`. Failures past `maxFailures` are included, without a
+  details path.
+- A **test-level timeout** ("Test timeout of N ms exceeded") gets its own hint
+  instead of the action-timeout one, which suggested raising a timeout that was
+  not the one hit.
+- The `error-context` attachment is no longer listed when its snapshot is
+  already shown inline.
+- The title path leaves out the project name, which the `project` attribute
+  carries.
+- `formatRepeatedFailure`, `truncateCallLog` and the `ManifestFailure` type are
+  exported.
 
 ### Changed (output format)
 

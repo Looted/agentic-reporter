@@ -124,6 +124,34 @@ export function cleanStack(stack: string, maxFrames: number): string {
   return lines.join('\n');
 }
 
+/**
+ * Shorten the "Call log:" section of a Playwright error. A timeout can carry
+ * dozens of `- waiting for…` lines; the first two say what was attempted and
+ * the last ones say where it got stuck, so the middle is dropped.
+ */
+export function truncateCallLog(message: string, maxLines: number): string {
+  if (!message || maxLines === Infinity) return message;
+  const lines = message.split('\n');
+  const header = lines.findIndex((line) => /^\s*Call log:\s*$/.test(line));
+  if (header === -1) return message;
+
+  let end = header + 1;
+  while (end < lines.length && /^\s+\S/.test(lines[end])) end++;
+  const log = lines.slice(header + 1, end);
+  const keep = Math.max(0, maxLines);
+  if (log.length <= keep) return message;
+
+  const head = Math.min(2, keep);
+  const tail = keep - head;
+  const dropped = log.length - head - tail;
+  const shortened = [
+    ...log.slice(0, head),
+    `  - … ${dropped} more line${dropped === 1 ? '' : 's'}`,
+    ...(tail > 0 ? log.slice(-tail) : []),
+  ];
+  return [...lines.slice(0, header + 1), ...shortened, ...lines.slice(end)].join('\n');
+}
+
 /** Fenced code block, or nothing when the body is empty. */
 function fenced(label: string, lang: string, body: string | undefined): string[] {
   if (!body) return [];
@@ -145,6 +173,10 @@ export function buildMarkdownContext(context: FailureContext, options: ResolvedO
   lines.push(`**Test:** ${fullTitlePath}`);
   lines.push(`**Location:** \`${location}\``);
   lines.push('');
+
+  if (context.attemptsSummary) {
+    lines.push(`**Retries:** ${context.attemptsSummary}`, '');
+  }
 
   lines.push(...fenced('**Code:**', 'text', context.snippet));
   lines.push(...fenced('**Stack:**', 'text', context.stack));
@@ -191,8 +223,10 @@ function failureAttributes(context: FailureContext): string {
   const project = context.projectName ? ` project="${escapeXml(context.projectName)}"` : '';
   const tags =
     context.tags && context.tags.length > 0 ? ` tags="${escapeXml(context.tags.join(' '))}"` : '';
+  const attempts =
+    context.attempts && context.attempts > 1 ? ` attempts="${context.attempts}"` : '';
 
-  return `id="${context.failureId}" type="${context.errorType}" source="${failureSource.phase}"${project} test_id="${escapeXml(testId)}" file="${escapeXml(context.fileName)}" line="${context.lineNumber}" duration="${context.duration}ms" retry="${context.retry}"${tags}`;
+  return `id="${context.failureId}" type="${context.errorType}" source="${failureSource.phase}"${project} test_id="${escapeXml(testId)}" file="${escapeXml(context.fileName)}" line="${context.lineNumber}" duration="${context.duration}ms" retry="${context.retry}"${attempts}${tags}`;
 }
 
 /**
@@ -235,6 +269,18 @@ ${escapeCdata(markdown)}
     ]]></context_markdown>
     ${reproduceTag}${detailsTag}
   </failure>`;
+}
+
+/**
+ * A failure identical to one already printed: the same test failing with the
+ * same error in another project. One line pointing at the first block instead
+ * of the whole block again.
+ */
+export function formatRepeatedFailure(context: FailureContext, sameAs: string): string {
+  const detailsAttr = context.detailsPath
+    ? ` details_file="${escapeXml(context.detailsPath)}"`
+    : '';
+  return `  <repeated_failure ${failureAttributes(context)} same_as="${sameAs}"${detailsAttr} />`;
 }
 
 /**

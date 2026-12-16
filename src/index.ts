@@ -22,6 +22,7 @@ export type {
   HintPattern,
   FailureContext,
   PreviousReportsPolicy,
+  ManifestFailure,
 } from './types';
 
 // Utilities (for custom extensions)
@@ -38,7 +39,9 @@ export {
   formatOverflowWarning,
   formatSummary,
   formatGlobalError,
+  formatRepeatedFailure,
   stripAnsi,
+  truncateCallLog,
 } from './formatter';
 export { getConsoleLogs, truncateLogs } from './logProcessor';
 
